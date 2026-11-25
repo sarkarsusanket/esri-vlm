@@ -69,6 +69,8 @@ class CLIPLightningModule(pl.LightningModule):
                                           # precomputed_text, rule-based mutations otherwise; data side)
         use_keywords: bool = True,  # build positive/negative keyword groups (data side)
         w_global: float = 1.0,  # summary caption <-> image CLS
+        w_kw_pair: float = 0.0,  # contrastive (siglip/clip) image <-> keyword-combination pair loss;
+                                 # 0 disables (backward compatible with checkpoints without it)
         w_translated: float = 0.3,  # translated summary <-> image CLS (only rows that have one)
         w_translated_consistency: float = 0.5,  # translated summary <-> English summary (mean 1-cos)
         w_dense: float = 1.0,  # individual dense sentences <-> image (multi-positive contrastive)
@@ -358,9 +360,12 @@ class CLIPLightningModule(pl.LightningModule):
                 if h.w_threshold > 0:
                     out["dense_threshold"] = self.threshold_loss(i, dt, batch["dense_pos"], batch["dense_neg"])
 
-            # 3) keywords: positive combinations vs. absent / swapped-keyword negatives
+            # 3) keywords: contrastive image<->keyword pair + positive combinations vs.
+            # absent / swapped-keyword negatives (counterfactual margin + threshold)
             if "kw" in se:
                 kt = se["kw"]
+                if h.w_kw_pair > 0:
+                    out["kw_pair"] = self.pair_loss(self.model.logits(i, kt), batch["kw_pos"])
                 uni.append(kt)
                 pg.append((kt, batch["kw_pos"]))
                 if h.w_counter > 0:
@@ -407,7 +412,7 @@ class CLIPLightningModule(pl.LightningModule):
             "translated_consistency": h.w_translated_consistency,
             "dense_cap": h.w_dense_cap, "dense_cap_cf": h.w_dense_cap_cf,
             "dense": h.w_dense, "dense_counter": h.w_counter, "dense_threshold": h.w_threshold,
-            "kw_counter": h.w_counter, "kw_threshold": h.w_threshold,
+            "kw_pair": h.w_kw_pair, "kw_counter": h.w_counter, "kw_threshold": h.w_threshold,
             "region": h.w_region, "uniform": h.w_uniform, "silhouette": h.w_silhouette,
             "relational": h.w_relational,
         }

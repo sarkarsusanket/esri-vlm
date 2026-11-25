@@ -25,7 +25,7 @@ model:
                                         # translated_col,dense_caption,cf_dense_caption}/); keywords and
                                         # regions use keyword_eos/ (summed individual keyword states)
   # ---- projected embedding space
-  embed_dim: 256
+  embed_dim: 512
   projection_type: mlp  # linear_probe | mlp | transformer
                                  # mlp: LayerNorm -> W_in -> residual W2 GELU(W1 h) -> LayerNorm
                                  # transformer: LayerNorm -> W_in -> TransformerEncoder -> LayerNorm
@@ -37,7 +37,7 @@ model:
   image_resolution: 224        # also forwarded to the datamodule
   vision_patch_size: 14        # DINOv2 ViT-S/14 (mask grid = 224 / 14 = 16)
   context_length: 256
-  learning_rate: 5e-4
+  learning_rate: 7.5e-4
   weight_decay: 0.1
   warmup_steps: 2000
   tokenizer_name: "Qwen/Qwen3-Embedding-0.6B"
@@ -47,39 +47,40 @@ model:
   use_mrl: true                 # Matryoshka Representation Learning: also apply the contrastive
                                  # losses on every nested prefix; geometry losses (uniform /
                                  # silhouette / relational) run once at full width only
-  mrl_dims: [64, 128, 256]       # nested widths; the full embed_dim (256) is always included last
-  use_masks: true             # true -> load masks + region-level loss; false -> nothing mask-related runs
+  mrl_dims: [64, 128, 256, 512]  # nested widths; the full embed_dim (512) is always included last
+  use_masks: false            # true -> load masks + region-level loss; false -> nothing mask-related runs
   use_hard_negatives: true     # dense hard negatives: precomputed cf sentences when precomputed_text,
                                # rule-based mutations otherwise (needs w_dense > 0)
   use_keywords: true           # positive keyword combinations + absent/swapped-keyword negatives;
                                 # combinations are sums of precomputed individual keyword EOS states
   w_global: 1.0                # summary caption  <-> image CLS
-  w_translated: 0.8            # translated summary (caption-xx/translated_col/) <-> image CLS;
-                               # only ~30% of the rows have one, hence the lower weight; 0 disables
-  w_translated_consistency: 0.5 # mean over translations of 1 - cos(English summary, translated
-                               # summary); keeps each language aligned with its English source
+  w_kw_pair: 1.0               # contrastive image <-> keyword-combination pair loss (key F lever)
+  w_translated: 0.0            # translated summary (caption-xx/translated_col/) <-> image CLS;
+                                # only ~30% of the rows have one, hence the lower weight; 0 disables
+  w_translated_consistency: 0.0 # mean over translations of 1 - cos(English summary, translated
+                                # summary); keeps each language aligned with its English source
   w_dense: 1.0                 # each dense sentence <-> its image (+ hard negatives); 0 disables
   w_dense_cap: 1.0             # whole dense caption <-> image (GCL); 0 disables
-  w_dense_cap_cf: 1.0          # whole dense paragraph (pos) vs. whole counterfactual paragraph (neg)
-                               # <-> image; needs precomputed cf states (precomputed_text); 0 disables
+  w_dense_cap_cf: 0.5          # whole dense paragraph (pos) vs. whole counterfactual paragraph (neg)
+                                # <-> image; needs precomputed cf states (precomputed_text); 0 disables
   w_region: 1.0                # masked patches <-> keyword text; only used if use_masks
   # counterfactual margin loss (dense sentences + keywords)
   w_counter: 1.0
   counter_margin: 0.5          # m in  m * (1 - s(a+, a-))
   counter_tau: 0.1             # temperature dividing the softplus argument
   # threshold (hinge-squared) loss on positive / negative similarities
-  w_threshold: 1.0
-  threshold_pos: 0.8           # t+ : positives are pulled above this
-  threshold_neg: 0.7           # t- : negatives are pushed below this
+  w_threshold: 0.3
+  threshold_pos: 0.5           # t+ : positives are pulled above this
+  threshold_neg: 0.1           # t- : negatives are pushed below this
   # geometry regularisers
-  w_uniform: 0.8
-  w_silhouette: 0.5
-  w_relational: 0.8            # (1/B) sum_i [cos_pre(i,j) - cos_post(i,j)] on precomputed
-                               # image CLS + caption EOS states; 0 disables
+  w_uniform: 0.2
+  w_silhouette: 0.0
+  w_relational: 0.0            # (1/B) sum_i [cos_pre(i,j) - cos_post(i,j)] on precomputed
+                                # image CLS + caption EOS states; 0 disables
   relational_pairing: perm     # how j is chosen: perm | shift | all
-  relational_squared: true    # true -> mean((cos_pre - cos_post)^2) (structure matching)
+  relational_squared: false   # true -> mean((cos_pre - cos_post)^2) (structure matching)
   region_min_coverage: 0.1     # a patch counts for a region if >= 10% of it is inside the mask
-  text_cache_size: 50000       # LRU cache of frozen Qwen pooled states for repeated on-the-fly
+  text_cache_size: 0           # LRU cache of frozen Qwen pooled states for repeated on-the-fly
                                # text; unused when precomputed_text=true; 0 disables
 
 data:
@@ -87,21 +88,21 @@ data:
                                           # caption-xx.parquet, masks/, keyword_eos/
   image_col: "image_bytes"   # only read when precomputed_image is false
   batch_size: 1024
-  num_workers: 30
+  num_workers: 32
   val_fraction: 0.1
   split_seed: 0
   zoom_filter: null            # only keep records whose image-xx.parquet `zoom` column equals this
                                # (e.g. 18 for a zoom-18-only ablation); null -> no zoom filtering
   # dense captions / hard negatives
-  dense_max_sentences: 5
+  dense_max_sentences: 6
   hard_neg_per_image: 4        # sentences per image that get a negative twin (the cf_dense_caption
                                # row when precomputed_text, a mutated sentence otherwise)
   hard_neg_mut_count: 1        # edits per mutated sentence (only when text embs are not precomputed)
   hard_neg_hardness: 0.5       # mutation hardness (only when text embs are not precomputed)
   # keyword groups
-  keyword_subsets: 2           # positive combos sampled per image
-  keyword_negs: 2              # absent single keywords used as negatives per image
-  keyword_hard_negs: 1         # swapped-keyword hard negatives per image
+  keyword_subsets: 4           # positive combos sampled per image
+  keyword_negs: 4              # absent single keywords used as negatives per image
+  keyword_hard_negs: 3         # swapped-keyword hard negatives per image
   keyword_hard_neg_swap: 1     # keywords replaced when building a hard negative
   # regions
   mask_subdir: "masks"
@@ -112,7 +113,7 @@ data:
   # augmentation (only applies when precomputed_image is false: precomputed embs are fixed)
   crop_scale: [0.5, 1.0]       # torchvision default was (0.08, 1): tiny crops break caption <-> image alignment
   hflip_prob: 0.0              # dense captions mention north/east/left/right; flipping makes them false
-  row_group_cache: 4
+  row_group_cache: 8
 
 trainer:
   accelerator: auto             # auto -> all visible CUDA devices (do NOT pin CUDA_VISIBLE_DEVICES here)
