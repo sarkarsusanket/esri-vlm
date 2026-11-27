@@ -26,6 +26,14 @@ Parallelization (multiple GPUs, even a single parquet file):
     With N=1 (default) the output is plain caption-XX.parquet, exactly like
     the InternVL script, so existing downstream code keeps working.
 
+Troubleshooting:
+    "Could not find nvcc and default cuda_home='/usr/local/cuda' doesn't exist"
+    at engine startup: your vLLM's FlashInfer sampling backend JIT-compiles a
+    CUDA kernel on first use and needs the CUDA *toolkit* (nvcc). Either
+        export VLLM_USE_FLASHINFER_SAMPLING=0     # use the native sampler, no nvcc needed
+    or make nvcc available (export CUDA_HOME=<dir containing bin/nvcc>, or
+    conda install -c nvidia cuda-toolkit).
+
 Install:
     pip install vllm pyarrow pandas pillow tqdm
 
@@ -74,6 +82,42 @@ PROMPT = (
     '{"summary":"<one sentence summary>","dense_caption":"<detailed paragraph>",'
     '"key_elements":["<element 1>","<element 2>"]}'
 )
+
+
+def fit_gpu_mem_util(requested: float) -> float:
+    """Auto-lower gpu_mem_util when other processes occupy the target GPU.
+
+    On shared machines (LM Studio servers, other training jobs) less memory
+    is free than on a fresh GPU, and vLLM hard-fails at startup when
+    gpu_mem_util x total > free. Check with nvidia-smi and fit.
+    """
+    import subprocess
+    try:
+        cudas = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        idxs = None
+        if cudas.strip():
+            idxs = [int(x) for x in cudas.split(",") if x.strip()]
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            text=True, timeout=20).strip().splitlines()
+        rows = [tuple(int(v) for v in l.split(",")[:2]) for l in out if "," in l]
+        if idxs is not None:
+            rows = [rows[i] for i in idxs if i < len(rows)] or rows
+        if not rows:
+            return requested
+        total, used = min(rows, key=lambda r: r[0] - r[1])  # least-free eligible GPU
+        free_gib = (total - used) / 1024.0
+        target_gib = requested * total / 1024.0
+        if target_gib > free_gib:
+            fitted = max(0.30, (free_gib * 0.95) / (total / 1024.0))  # ~5% headroom
+            logging.info("GPU has only %.1f GiB free (other processes hold %.1f GiB); "
+                         "lowering gpu_mem_util %.2f -> %.2f",
+                         free_gib, used / 1024.0, requested, fitted)
+            return fitted
+    except Exception as e:  # noqa: BLE001
+        logging.warning("GPU free-memory pre-check failed (%s); using requested gpu_mem_util", e)
+    return requested
 
 
 def clean_text(v: Any) -> str:
@@ -311,6 +355,9 @@ def main() -> None:
                  len(pending_files), args.shard, args.num_shards)
 
     from vllm import LLM, SamplingParams
+
+    # Auto-lower gpu_mem_util if other processes occupy the target GPU.
+    args.gpu_mem_util = fit_gpu_mem_util(args.gpu_mem_util)
 
     # Load model ONCE outside the loop to avoid reload overhead
     llm = LLM(

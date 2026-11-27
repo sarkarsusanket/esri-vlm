@@ -1,67 +1,24 @@
 #!/usr/bin/env python3
-"""Dense captioning with Qwen3.5-9B (thinking mode OFF) on an H100 using vLLM.
-
-Same pipeline as generate_caption_internvl.py (batch parquet processing,
-resumable via progress JSONL, one retry pass with light sampling), with the
-Qwen-specific prompt construction:
-
-- The image is passed as a chat *content part* and the Qwen chat template
-  inserts the image placeholder token. Do NOT put a literal "<image>" tag
-  in the text (that is the InternVL convention).
-- *** CRITICAL: thinking mode must be disabled. ***
-  Qwen3.5's chat template defaults to thinking ON, and the model spends its
-  whole token budget on reasoning and emits NO JSON. The template variable
-  must be passed as a DIRECT kwarg to apply_chat_template (below):
-      tok.apply_chat_template(..., enable_thinking=False)
-  NOTE: chat_template_kwargs={"enable_thinking": False} is IGNORED by
-  transformers 5.x — do not use that form.
-
-- Qwen3.5-9B is a hybrid attention/Mamba model: every in-flight sequence
-  needs one Mamba state block. vLLM refuses to start if
-  max_num_seqs > available Mamba blocks. The defaults here
-  (gpu_mem_util=0.92, max_num_seqs=256) are safe; if you lower
-  --gpu_mem_util a lot, lower --max_num_seqs to match
-  (e.g. gpu_mem_util=0.3 only yields ~113 blocks -> use --max_num_seqs 100).
-
-Parallelization (multiple GPUs, even a single parquet file):
-    Row-level sharding: shard S of N processes the rows where
-    row_index % N == S and writes caption-XX.shard-S-of-N.parquet.
-    Launch one process per GPU, then merge:
-
-      for i in 0 1 2 3; do
-        CUDA_VISIBLE_DEVICES=$i python3 generate_caption_qwen35_9b.py \
-            --input_dir /path/to/parquet_dir --num_shards 4 --shard $i &
-      done
-      wait
-      python3 generate_caption_qwen35_9b.py --input_dir /path/to/parquet_dir --merge
-
-    With N=1 (default) the output is plain caption-XX.parquet, exactly like
-    the InternVL script, so existing downstream code keeps working.
-
-Install:
-    pip install vllm pyarrow pandas pillow tqdm
-
-Run:
-    python generate_caption_qwen35_9b.py --input_dir /path/to/parquet_dir
-"""
+"""Dense captioning with Qwen3.5-9B (thinking mode OFF) across all GPUs via multiprocessing."""
 from __future__ import annotations
 
 import os
-if "CUDA_VISIBLE_DEVICES" not in os.environ:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-# Qwen3.5-9B lives here (bench-verified). Respect an existing HF_HOME if set.
+
 os.environ.setdefault("HF_HOME", "/data/susanket/hf_cache")
 
 import argparse
 import io
 import json
 import logging
-import math
+import multiprocessing as mp
 import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import Empty
 from typing import Any
 
+import pandas as pd
 import pyarrow.parquet as pq
 from PIL import Image
 from tqdm import tqdm
@@ -73,8 +30,6 @@ FORBIDDEN = (
     "image processing", "language model", "provided image", "unable to",
 )
 
-# Identical to the production InternVL prompt, minus the leading "<image>\n"
-# (the image is a separate chat content part for Qwen models).
 PROMPT = (
     "Provide a detailed and exhaustive dense caption for this image. "
     "Analyze the visual content across background, main foreground subjects, "
@@ -86,6 +41,56 @@ PROMPT = (
     '{"summary":"<one sentence summary>","dense_caption":"<detailed paragraph>",'
     '"key_elements":["<element 1>","<element 2>"]}'
 )
+
+
+def get_gpu_indices() -> list[int]:
+    """Return physical GPU indices to use, honoring CUDA_VISIBLE_DEVICES if set."""
+    env_val = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if env_val:
+        idxs = [int(x.strip()) for x in env_val.split(",") if x.strip()]
+        if idxs:
+            return idxs
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            text=True,
+            timeout=15,
+        ).strip().splitlines()
+        idxs = [int(line.strip()) for line in out if line.strip().isdigit()]
+        if idxs:
+            return idxs
+    except Exception:  # noqa: BLE001
+        pass
+    import torch
+    return list(range(torch.cuda.device_count()))
+
+
+def fit_gpu_mem_util(requested: float, physical_gpu_idx: int) -> float:
+    """Auto-lower gpu_mem_util if other processes already occupy this GPU."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=20,
+        ).strip().splitlines()
+        for line in out:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3 and int(parts[0]) == physical_gpu_idx:
+                total, used = int(parts[1]), int(parts[2])
+                free_gib = (total - used) / 1024.0
+                target_gib = requested * total / 1024.0
+                if target_gib > free_gib:
+                    fitted = max(0.30, (free_gib * 0.95) / (total / 1024.0))
+                    logging.info(
+                        "[GPU %d] %.1f GiB free (%.1f GiB used); lowering gpu_mem_util %.2f -> %.2f",
+                        physical_gpu_idx, free_gib, used / 1024.0, requested, fitted,
+                    )
+                    return fitted
+                return requested
+    except Exception as e:  # noqa: BLE001
+        logging.warning("[GPU %d] Free-memory check failed (%s); keeping %.2f", physical_gpu_idx, e, requested)
+    return requested
 
 
 def clean_text(v: Any) -> str:
@@ -116,8 +121,11 @@ def parse_dense_caption(raw: str) -> dict[str, Any]:
     low = caption.casefold()
     if any(p in low for p in FORBIDDEN):
         raise ValueError("Dense caption contains prohibited meta text")
-    return {"summary": summary, "dense_caption": caption,
-            "key_elements": [clean_text(e) for e in elements]}
+    return {
+        "summary": summary,
+        "dense_caption": caption,
+        "key_elements": [clean_text(e) for e in elements],
+    }
 
 
 def decode(item: tuple[str, Any]):
@@ -131,43 +139,37 @@ def decode(item: tuple[str, Any]):
         return name, None, str(e)
 
 
-def iter_chunks(path: Path, img_col: str, name_col: str, chunk: int,
-                skip: set[str], num_shards: int = 1, shard: int = 0):
+def iter_file_batches(path: Path, img_col: str, name_col: str, chunk_size: int, skip: set[str]):
+    """Yield (start_row, [(name, raw_img), ...]) batches for a parquet file."""
     pf = pq.ParquetFile(path)
     cols = [img_col] + ([name_col] if name_col in pf.schema_arrow.names else [])
-    counter = 0
-    for rb in pf.iter_batches(batch_size=chunk, columns=cols):
+    row_offset = 0
+    for rb in pf.iter_batches(batch_size=chunk_size, columns=cols):
         imgs = rb.column(img_col).to_pylist()
-        names = (rb.column(name_col).to_pylist() if name_col in cols
-                 else [f"image_{counter + i}" for i in range(len(imgs))])
-        pairs = []
-        for i, (n, v) in enumerate(zip(names, imgs)):
-            if num_shards > 1 and (counter + i) % num_shards != shard:
-                continue
-            if n in skip:
-                continue
-            pairs.append((n, v))
-        counter += len(imgs)
+        names = (
+            rb.column(name_col).to_pylist()
+            if name_col in cols
+            else [f"image_{row_offset + i}" for i in range(len(imgs))]
+        )
+        pairs = [(n, v) for n, v in zip(names, imgs) if n not in skip]
+        start = row_offset
+        row_offset += len(imgs)
         if pairs:
-            yield pairs
+            yield start, pairs
 
 
 def build_requests(tok, pil_items):
-    # Qwen style: image as a content part; the chat template inserts the
-    # image placeholder token, which vLLM's mm processor expands.
-    #
-    # enable_thinking=False is MANDATORY for Qwen3.5 and must be a direct
-    # kwarg (transformers 5.x ignores chat_template_kwargs for this).
-    # Without it the model thinks and produces no JSON.
+    # enable_thinking=False must be a direct kwarg to apply_chat_template.
     prompt = tok.apply_chat_template(
         [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT}]}],
-        tokenize=False, add_generation_prompt=True,
+        tokenize=False,
+        add_generation_prompt=True,
         enable_thinking=False,
     )
     return [{"prompt": prompt, "multi_modal_data": {"image": img}} for _, img in pil_items]
 
 
-def run(llm, tok, sp, pil_items):
+def run_batch(llm, tok, sp, pil_items):
     outs = llm.generate(build_requests(tok, pil_items), sp, use_tqdm=False)
     res = []
     for (name, _), o in zip(pil_items, outs):
@@ -175,170 +177,90 @@ def run(llm, tok, sp, pil_items):
         try:
             res.append({"file_name": name, "status": "ok", "error": None, **parse_dense_caption(text)})
         except Exception as e:  # noqa: BLE001
-            res.append({"file_name": name, "status": "failed", "error": str(e),
-                        "summary": "", "dense_caption": "", "key_elements": []})
+            res.append({
+                "file_name": name,
+                "status": "failed",
+                "error": str(e),
+                "summary": "",
+                "dense_caption": "",
+                "key_elements": [],
+            })
     return res
 
 
-def process_single_parquet(
-    input_file: Path,
-    output_file: Path,
-    llm: Any,
-    tok: Any,
-    sp: Any,
-    sp_retry: Any,
+def output_path_for(input_file: Path) -> Path:
+    return input_file.parent / input_file.name.replace("image", "caption", 1)
+
+
+def worker_progress_path(output_file: Path, worker_id: int) -> Path:
+    return output_file.with_suffix(f".w{worker_id}.progress.jsonl")
+
+
+def process_batch_pairs(pairs, llm, tok, sp, sp_retry, pool):
+    decoded = list(pool.map(decode, pairs))
+    ok = [(n, im) for n, im, e in decoded if im is not None]
+    bad = [
+        {"file_name": n, "status": "failed", "error": e, "summary": "",
+         "dense_caption": "", "key_elements": []}
+        for n, im, e in decoded if im is None
+    ]
+    results = run_batch(llm, tok, sp, ok) if ok else []
+
+    imgs = dict(ok)
+    retry = [(r["file_name"], imgs[r["file_name"]]) for r in results if r["status"] == "failed"]
+    if retry:
+        fixed = {r["file_name"]: r for r in run_batch(llm, tok, sp_retry, retry)}
+        results = [fixed.get(r["file_name"], r) if r["status"] == "failed" else r for r in results]
+
+    return results + bad
+
+
+def finalize_parquet(input_file: Path, output_file: Path, num_workers: int) -> None:
+    """Merge per-worker progress files into final caption parquet and clean up temp files."""
+    merged: dict[str, dict] = {}
+    for wid in range(num_workers):
+        p = worker_progress_path(output_file, wid)
+        if p.exists():
+            for line in p.read_text().splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    merged[rec["file_name"]] = rec
+
+    final_df = pd.DataFrame(list(merged.values()))
+    final_df.to_parquet(output_file, index=False)
+
+    for wid in range(num_workers):
+        p = worker_progress_path(output_file, wid)
+        if p.exists():
+            p.unlink()
+
+    n_fail = int((final_df["status"] == "failed").sum()) if not final_df.empty else 0
+    logging.info("Wrote %s (%d rows, %d failed) from %s", output_file.name, len(final_df), n_fail, input_file.name)
+
+
+def gpu_worker(
+    worker_id: int,
+    physical_gpu_idx: int,
+    task_queue: mp.Queue,
+    done_queue: mp.Queue,
     args: argparse.Namespace,
-    pool: ThreadPoolExecutor,
 ) -> None:
-    logging.info("Starting processing: %s -> %s (shard %d/%d)",
-                 input_file.name, output_file.name, args.shard, args.num_shards)
-    progress = output_file.with_suffix(".progress.jsonl")
-    done: dict[str, dict] = {}
-    if progress.exists():
-        for line in progress.read_text().splitlines():
-            if line.strip():
-                r = json.loads(line)
-                done[r["file_name"]] = r
-        logging.info("Resuming %s: %d rows already done", input_file.name, len(done))
-
-    total = pq.ParquetFile(input_file).metadata.num_rows
-    if args.num_shards > 1:
-        total = math.ceil(total / args.num_shards)
-    pbar = tqdm(total=total, initial=len(done), desc=f"Captioning {input_file.name}")
-
-    with open(progress, "a") as pf:
-        chunks = iter_chunks(input_file, args.image_column, args.file_name_column,
-                             args.chunk_size, set(done), args.num_shards, args.shard)
-        for pairs in chunks:
-            decoded = list(pool.map(decode, pairs))
-            ok = [(n, im) for n, im, e in decoded if im is not None]
-            bad = [{"file_name": n, "status": "failed", "error": e, "summary": "",
-                    "dense_caption": "", "key_elements": []} for n, im, e in decoded if im is None]
-
-            results = run(llm, tok, sp, ok) if ok else []
-
-            # Retry pass for failures
-            imgs = dict(ok)
-            retry = [(r["file_name"], imgs[r["file_name"]]) for r in results if r["status"] == "failed"]
-            if retry:
-                fixed = {r["file_name"]: r for r in run(llm, tok, sp_retry, retry)}
-                results = [fixed.get(r["file_name"], r) if r["status"] == "failed" else r for r in results]
-
-            for r in results + bad:
-                done[r["file_name"]] = r
-                pf.write(json.dumps(r) + "\n")
-            pf.flush()
-            pbar.update(len(pairs))
-
-    pbar.close()
-
-    # Save final Parquet output and clean up progress JSONL file
-    import pandas as pd
-    final = pd.DataFrame(list(done.values()))
-    final.to_parquet(output_file, index=False)
-    if progress.exists():
-        progress.unlink()
-
-    n_fail = int((final["status"] == "failed").sum())
-    logging.info("Completed %s: %d rows (%d failed) -> %s", input_file.name, len(final), n_fail, output_file.name)
-
-
-def shard_output_path(input_file: Path, num_shards: int, shard: int) -> Path:
-    output_name = input_file.name.replace("image", "caption", 1)  # image-00.parquet -> caption-00.parquet
-    if num_shards <= 1:
-        return input_file.parent / output_name
-    stem = output_name[: -len(".parquet")]
-    return input_file.parent / f"{stem}.shard-{shard}-of-{num_shards}.parquet"
-
-
-def merge_shards(input_dir: Path) -> None:
-    """Combine caption-*.shard-I-of-N.parquet shards into caption-*.parquet."""
-    import pandas as pd
-    shard_files = sorted(input_dir.glob("**/caption-*.shard-*-of-*.parquet"))
-    if not shard_files:
-        logging.info("No shard files to merge in %s", input_dir)
-        return
-    groups: dict[tuple[Path, str, int], list[Path]] = {}
-    for f in shard_files:
-        m = re.match(r"^(.+)\.shard-(\d+)-of-(\d+)\.parquet$", f.name)
-        if not m:
-            continue
-        groups.setdefault((f.parent, m.group(1), int(m.group(3))), []).append(f)
-
-    for (parent, base_name, n), files in sorted(groups.items()):
-        if len(files) != n:
-            logging.warning("Shard group %s incomplete (%d/%d) — skipping", base_name, len(files), n)
-            continue
-        frames = [pd.read_parquet(f) for f in sorted(files)]
-        out = pd.concat(frames, ignore_index=True)
-        final = parent / f"{base_name}.parquet"
-        out.to_parquet(final, index=False)
-        for f in files:
-            f.unlink()
-        logging.info("Merged %d shards -> %s (%d rows)", n, final, len(out))
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--input_dir", required=True, help="Directory containing image parquets (e.g. image-00.parquet)")
-    ap.add_argument("--image_column", default="image_bytes")
-    ap.add_argument("--file_name_column", default="file_name")
-    ap.add_argument("--model_name", default="Qwen/Qwen3.5-9B")
-    ap.add_argument("--chunk_size", type=int, default=1024, help="Images submitted to vLLM at once.")
-    ap.add_argument("--max_new_tokens", type=int, default=400)
-    # Hybrid Mamba/attention model: max_num_seqs must stay within the
-    # available Mamba state blocks (see module docstring). 256 is safe at
-    # the default gpu_mem_util=0.92.
-    ap.add_argument("--max_num_seqs", type=int, default=256)
-    ap.add_argument("--gpu_mem_util", type=float, default=0.92)
-    ap.add_argument("--decode_threads", type=int, default=32)
-    ap.add_argument("--num_shards", type=int, default=1, help="Number of parallel shards (one per GPU process).")
-    ap.add_argument("--shard", type=int, default=0, help="This process's shard index, 0-based.")
-    ap.add_argument("--merge", action="store_true", help="Merge caption-*.shard-*-of-*.parquet into caption-*.parquet and exit.")
-    args = ap.parse_args()
-
-    input_dir = Path(args.input_dir)
-
-    if args.merge:
-        merge_shards(input_dir)
-        return
-
-    if args.num_shards > 1 and not (0 <= args.shard < args.num_shards):
-        raise SystemExit(f"--shard must be in [0, {args.num_shards - 1}], got {args.shard}")
-
-    # Target all parquet files starting with "image-" or named "image*.parquet"
-    all_image_files = sorted(input_dir.glob("**/image*.parquet"))
-
-    if not all_image_files:
-        logging.warning("No image parquet files found matching 'image*.parquet' in %s", input_dir)
-        return
-
-    # Filter out files that already have completed outputs (for this shard)
-    pending_files = []
-    for img_path in all_image_files:
-        output_path = shard_output_path(img_path, args.num_shards, args.shard)
-        if output_path.exists():
-            logging.info("Skipping finished file: %s", output_path.name)
-            continue
-        pending_files.append((img_path, output_path))
-
-    if not pending_files:
-        logging.info("All image parquets have already been processed for shard %d/%d!",
-                     args.shard, args.num_shards)
-        return
-
-    logging.info("Found %d pending parquet file(s) to process (shard %d/%d).",
-                 len(pending_files), args.shard, args.num_shards)
+    # Isolate this worker to its single assigned GPU before importing torch/vllm.
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(physical_gpu_idx)
 
     from vllm import LLM, SamplingParams
 
-    # Load model ONCE outside the loop to avoid reload overhead
+    mem_util = fit_gpu_mem_util(args.gpu_mem_util, physical_gpu_idx)
+    logging.info("[Worker %d -> GPU %d] Loading %s (gpu_mem_util=%.2f)",
+                 worker_id, physical_gpu_idx, args.model_name, mem_util)
+
     llm = LLM(
         model=args.model_name,
+        tensor_parallel_size=1,
         trust_remote_code=True,
         dtype="bfloat16",
         max_model_len=8192,
-        gpu_memory_utilization=args.gpu_mem_util,
+        gpu_memory_utilization=mem_util,
         max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=32768,
         enable_prefix_caching=True,
@@ -349,12 +271,153 @@ def main() -> None:
     sp_retry = SamplingParams(temperature=0.3, top_p=0.9, max_tokens=args.max_new_tokens + 200)
 
     with ThreadPoolExecutor(args.decode_threads) as pool:
-        for input_file, output_file in pending_files:
-            process_single_parquet(input_file, output_file, llm, tok, sp, sp_retry, args, pool)
+        while True:
+            msg = task_queue.get()
+            if msg is None:  # Poison pill: shut down
+                break
 
-    if args.num_shards > 1:
-        logging.info("Shard %d/%d done. When all shards finish, run --merge to combine outputs.",
-                     args.shard, args.num_shards)
+            kind = msg[0]
+            if kind == "file":
+                _, in_str, out_str, skip_list = msg
+                in_path, out_path = Path(in_str), Path(out_str)
+                skip = set(skip_list)
+                prog_path = worker_progress_path(out_path, worker_id)
+                with open(prog_path, "a") as pf:
+                    for _, pairs in iter_file_batches(in_path, args.image_column, args.file_name_column, args.chunk_size, skip):
+                        rows = process_batch_pairs(pairs, llm, tok, sp, sp_retry, pool)
+                        for r in rows:
+                            pf.write(json.dumps(r) + "\n")
+                        pf.flush()
+                        done_queue.put(("progress", out_str, len(pairs)))
+                done_queue.put(("file_done", in_str, out_str))
+
+            elif kind == "batch":
+                _, out_str, pairs = msg
+                out_path = Path(out_str)
+                prog_path = worker_progress_path(out_path, worker_id)
+                rows = process_batch_pairs(pairs, llm, tok, sp, sp_retry, pool)
+                with open(prog_path, "a") as pf:
+                    for r in rows:
+                        pf.write(json.dumps(r) + "\n")
+                    pf.flush()
+                done_queue.put(("progress", out_str, len(pairs)))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input_dir", required=True, help="Directory containing image parquets (e.g. image-00.parquet)")
+    ap.add_argument("--image_column", default="image_bytes")
+    ap.add_argument("--file_name_column", default="file_name")
+    ap.add_argument("--model_name", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--chunk_size", type=int, default=1024, help="Rows per batch sent to a worker.")
+    ap.add_argument("--max_new_tokens", type=int, default=400)
+    ap.add_argument("--max_num_seqs", type=int, default=256)
+    ap.add_argument("--gpu_mem_util", type=float, default=0.92)
+    ap.add_argument("--decode_threads", type=int, default=16, help="Decode threads per GPU worker.")
+    args = ap.parse_args()
+
+    input_dir = Path(args.input_dir)
+    all_image_files = sorted(input_dir.glob("**/image*.parquet"))
+    if not all_image_files:
+        logging.warning("No image parquet files found matching 'image*.parquet' in %s", input_dir)
+        return
+
+    pending: list[tuple[Path, Path]] = []
+    for img_path in all_image_files:
+        out_path = output_path_for(img_path)
+        if out_path.exists():
+            logging.info("Skipping already completed output: %s", out_path.name)
+            continue
+        pending.append((img_path, out_path))
+
+    if not pending:
+        logging.info("All image parquets already have outputs in %s.", input_dir)
+        return
+
+    gpu_indices = get_gpu_indices()
+    num_workers = len(gpu_indices)
+    if num_workers == 0:
+        raise RuntimeError("No GPUs found.")
+
+    logging.info("Spawning %d GPU worker(s) across GPUs %s for %d file(s).",
+                 num_workers, gpu_indices, len(pending))
+
+    ctx = mp.get_context("spawn")
+    task_queue: mp.Queue = ctx.Queue(maxsize=num_workers * 4)
+    done_queue: mp.Queue = ctx.Queue()
+
+    workers = []
+    for wid, phys_gpu in enumerate(gpu_indices):
+        p = ctx.Process(target=gpu_worker, args=(wid, phys_gpu, task_queue, done_queue, args))
+        p.start()
+        workers.append(p)
+
+    try:
+        # Collect any existing partial progress from prior interrupted runs
+        already_done_by_file: dict[str, set[str]] = {}
+        for in_path, out_path in pending:
+            seen: set[str] = set()
+            for wid in range(num_workers):
+                p = worker_progress_path(out_path, wid)
+                if p.exists():
+                    for line in p.read_text().splitlines():
+                        if line.strip():
+                            seen.add(json.loads(line)["file_name"])
+            already_done_by_file[str(out_path)] = seen
+
+        if len(pending) >= num_workers:
+            # File-level dynamic distribution: workers pull whole files from the queue
+            total_rows = sum(pq.ParquetFile(inp).metadata.num_rows for inp, _ in pending)
+            initial_done = sum(len(v) for v in already_done_by_file.values())
+            pbar = tqdm(total=total_rows, initial=initial_done, desc="Captioning parquets")
+
+            for in_path, out_path in pending:
+                task_queue.put(("file", str(in_path), str(out_path), list(already_done_by_file[str(out_path)])))
+
+            remaining_files = len(pending)
+            file_map = {str(out_path): in_path for in_path, out_path in pending}
+            while remaining_files > 0:
+                kind, a, b = done_queue.get()
+                if kind == "progress":
+                    pbar.update(b)
+                elif kind == "file_done":
+                    in_str, out_str = a, b
+                    finalize_parquet(Path(in_str), Path(out_str), num_workers)
+                    remaining_files -= 1
+            pbar.close()
+        else:
+            # Fewer files than GPUs: stream chunks dynamically across all GPUs
+            for in_path, out_path in pending:
+                total_rows = pq.ParquetFile(in_path).metadata.num_rows
+                init_done = len(already_done_by_file[str(out_path)])
+                pbar = tqdm(total=total_rows, initial=init_done, desc=f"Captioning {in_path.name}")
+
+                in_flight = 0
+                for _, pairs in iter_file_batches(
+                    in_path, args.image_column, args.file_name_column,
+                    args.chunk_size, already_done_by_file[str(out_path)],
+                ):
+                    task_queue.put(("batch", str(out_path), pairs))
+                    in_flight += 1
+                    while in_flight >= num_workers * 2:
+                        kind, _, count = done_queue.get()
+                        if kind == "progress":
+                            pbar.update(count)
+                            in_flight -= 1
+
+                while in_flight > 0:
+                    kind, _, count = done_queue.get()
+                    if kind == "progress":
+                        pbar.update(count)
+                        in_flight -= 1
+
+                pbar.close()
+                finalize_parquet(in_path, out_path, num_workers)
+    finally:
+        for _ in workers:
+            task_queue.put(None)
+        for p in workers:
+            p.join()
 
 
 if __name__ == "__main__":
