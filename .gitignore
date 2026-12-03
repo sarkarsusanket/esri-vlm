@@ -8,3 +8,4 @@ lightning_logs/
 *.ckpt
 *.csv
 wandb/
+*.log

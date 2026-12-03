@@ -34,6 +34,9 @@ from sft.loader import load_pretrained_clip
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
+# LAION CLIP was trained with these normalisation stats (src/shards.py CLIP_MEAN/CLIP_STD)
+CLIP_MEAN = [0.48145466, 0.4578275, 0.40821073]
+CLIP_STD = [0.26862954, 0.26130258, 0.27577711]
 
 BENCHMARK_ROOT = rf"/data/susanket/vlm/eval"
 
@@ -90,7 +93,8 @@ def load_sft_clip(ckpt: dict, device: torch.device):
 class ImageFolderFlat(Dataset):
     """Loads images from class subfolders in image-class/ directory."""
 
-    def __init__(self, root: str, image_size: int = 224):
+    def __init__(self, root: str, image_size: int = 224,
+                 mean=IMAGENET_MEAN, std=IMAGENET_STD, limit: int = None):
         self.root = Path(root)
         self.image_size = image_size
 
@@ -98,8 +102,9 @@ class ImageFolderFlat(Dataset):
             transforms.Resize(image_size, interpolation=transforms.InterpolationMode.BICUBIC),
             transforms.CenterCrop(image_size),
             transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            transforms.Normalize(mean=mean, std=std),
         ])
+        self.limit = limit
 
         self.samples: List[Tuple[Path, str]] = []
         self.class_names: List[str] = sorted([
@@ -112,6 +117,8 @@ class ImageFolderFlat(Dataset):
             for img_path in sorted(cls_dir.iterdir()):
                 if img_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff", ".tif"}:
                     self.samples.append((img_path, cls_name))
+        if self.limit is not None:
+            self.samples = self.samples[: self.limit]
 
     def __len__(self):
         return len(self.samples)
@@ -129,15 +136,18 @@ class ImageFolderFlat(Dataset):
 class ParquetCaptionDataset(Dataset):
     """Loads image-caption pairs directly from a Parquet file containing image bytes and text."""
 
-    def __init__(self, parquet_path: str, image_size: int = 224):
+    def __init__(self, parquet_path: str, image_size: int = 224,
+                 mean=IMAGENET_MEAN, std=IMAGENET_STD, limit: int = None):
         self.df = pd.read_parquet(parquet_path)
+        if limit is not None:
+            self.df = self.df.iloc[:limit]
         self.image_size = image_size
 
         self.transform = transforms.Compose([
             transforms.Resize(image_size, interpolation=transforms.InterpolationMode.BICUBIC),
             transforms.CenterCrop(image_size),
             transforms.ToTensor(),
-            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            transforms.Normalize(mean=mean, std=std),
         ])
 
     def __len__(self):
@@ -325,8 +335,8 @@ def evaluate_mrl_metrics(txt_emb_full: np.ndarray, img_emb_full: np.ndarray, mrl
     return mrl_results
 
 
-def evaluate_image_class(model: CLIP, tokenizer, dataset_dir: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
-    dataset = ImageFolderFlat(str(dataset_dir), image_size=image_size)
+def evaluate_image_class(model: CLIP, tokenizer, dataset_dir: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int], mean=IMAGENET_MEAN, std=IMAGENET_STD, limit: int = None) -> Dict:
+    dataset = ImageFolderFlat(str(dataset_dir), image_size=image_size, mean=mean, std=std, limit=limit)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
     img_emb, img_labels = encode_images_in_batches(model, loader, device)
@@ -349,8 +359,8 @@ def evaluate_image_class(model: CLIP, tokenizer, dataset_dir: Path, device: torc
     }
 
 
-def evaluate_image_cap(model: CLIP, tokenizer, parquet_path: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
-    dataset = ParquetCaptionDataset(str(parquet_path), image_size=image_size)
+def evaluate_image_cap(model: CLIP, tokenizer, parquet_path: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int], mean=IMAGENET_MEAN, std=IMAGENET_STD, limit: int = None) -> Dict:
+    dataset = ParquetCaptionDataset(str(parquet_path), image_size=image_size, mean=mean, std=std, limit=limit)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
     img_emb, captions = encode_images_in_batches(model, loader, device)
@@ -647,21 +657,14 @@ def generate_html_report(
 # Main Execution Pipeline
 # ==========================================
 
-def main():
-    parser = argparse.ArgumentParser(description="Evaluate CLIP checkpoint on class and caption evaluation suites with MRL classification and retrieval support.")
-    parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file")
-    parser.add_argument("--output", type=str, default=None, help="Output HTML path")
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--image_size", type=int, default=224)
-    parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--mrl_dims", type=int, nargs="+", default=[64, 128, 256], help="List of MRL dimensions to evaluate")
-    args = parser.parse_args()
+def load_eval_model(ckpt_path: str, device: torch.device):
+    """Load a trained checkpoint and return ``(model, tokenizer)`` in eval mode.
 
-    device = torch.device(args.device) if args.device else (torch.device("cuda" if torch.cuda.is_available() else "cpu"))
-
-    print(f"Loading checkpoint: {args.ckpt_path}")
-    print(f"Evaluating MRL dimensions: {args.mrl_dims}")
-    ckpt = torch.load(args.ckpt_path, map_location=device, weights_only=False)
+    Handles the three checkpoint families this repo produces: SFT checkpoints
+    (``ckpt_path`` + ``precomputed_features`` in the hparams), ``CLIPLightningModule``
+    checkpoints (incl. the LAION CLIP backend), and raw state-dict checkpoints.
+    """
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
 
     if is_sft_checkpoint(ckpt):
         model, tokenizer = load_sft_clip(ckpt, device)
@@ -670,10 +673,9 @@ def main():
             ckpt['hyper_parameters'].pop(hp_key, None)
 
         model_hp = dict(ckpt["hyper_parameters"])
-        model_hp["load_text_backbone"] = True  
+        model_hp["load_text_backbone"] = True
         lightning_model = CLIPLightningModule(**model_hp).to(device)
         lightning_model.load_state_dict(ckpt["state_dict"])
-        lightning_model.eval()
         model = lightning_model.model
         tokenizer = lightning_model.tokenizer
     else:
@@ -681,8 +683,29 @@ def main():
         tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B", padding_side="left")
 
     model.eval()
+    return model, tokenizer
 
-    benchmark_root = Path(BENCHMARK_ROOT)
+
+def checkpoint_backend(ckpt_path: str) -> str:
+    """The ``image_backend`` hparam of a Lightning checkpoint ('laion' or the DINOv2 default)."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    hp = ckpt.get("hyper_parameters", {}) if isinstance(ckpt, dict) else {}
+    return str(hp.get("image_backend", "dinov2"))
+
+
+def run_eval(model, tokenizer, device: torch.device, output_path: str,
+             batch_size: int = 64, image_size: int = 224, mrl_dims=None,
+             benchmark_root: str = BENCHMARK_ROOT, mean=IMAGENET_MEAN, std=IMAGENET_STD,
+             limit: int = None, ckpt_label: str = None) -> Dict:
+    """Run the image-class + image-caption benchmarks on an already-loaded model and write
+    the HTML report to ``output_path``. ``mean/std`` must match how the model was trained
+    (CLIP stats for the laion backend, ImageNet otherwise); ``limit`` subsamples each
+    dataset (fast iteration); returns the results dict."""
+    mrl_dims = list(mrl_dims or [64, 128, 256])
+    if limit in (0, None):
+        limit = None
+    print(f"Evaluating MRL dimensions: {mrl_dims}" + (f" | per-dataset limit: {limit}" if limit else ""))
+    benchmark_root = Path(benchmark_root)
     class_dir = benchmark_root / "image-class"
     cap_dir = benchmark_root / "image-cap"
 
@@ -694,7 +717,8 @@ def main():
         for ds in sorted([d for d in class_dir.iterdir() if d.is_dir()]):
             print(f"\n[Image-Class] Evaluating {ds.name}...", end=" ", flush=True)
             t0 = time.time()
-            res = evaluate_image_class(model, tokenizer, ds, device, args.batch_size, args.image_size, args.mrl_dims)
+            res = evaluate_image_class(model, tokenizer, ds, device, batch_size, image_size, mrl_dims,
+                                       mean=mean, std=std, limit=limit)
             print(f"done ({time.time()-t0:.1f}s) | Acc@1: {res['Acc@1']*100:.2f}% | T2I R@1: {res['T2I_R@1']*100:.2f}%")
             for dim, mrl_res in res["mrl_metrics"].items():
                 print(f"   -> MRL Dim {dim}: Acc@1: {mrl_res.get('Acc@1', 0)*100:.2f}% | T2I R@1: {mrl_res['T2I_R@1']*100:.2f}%")
@@ -707,15 +731,42 @@ def main():
             ds_name = p_file.stem
             print(f"\n[Image-Cap] Evaluating {ds_name}...", end=" ", flush=True)
             t0 = time.time()
-            res = evaluate_image_cap(model, tokenizer, p_file, device, args.batch_size, args.image_size, args.mrl_dims)
+            res = evaluate_image_cap(model, tokenizer, p_file, device, batch_size, image_size, mrl_dims,
+                                     mean=mean, std=std, limit=limit)
             print(f"done ({time.time()-t0:.1f}s) | T2I R@1: {res['T2I_R@1']*100:.2f}%")
             for dim, mrl_res in res["mrl_metrics"].items():
                 print(f"   -> MRL Dim {dim}: T2I R@1: {mrl_res['T2I_R@1']*100:.2f}%")
             cap_results[ds_name] = res
 
     # 3. Generate HTML Report
+    generate_html_report(ckpt_label or output_path, str(benchmark_root), class_results, cap_results,
+                         mrl_dims, output_path)
+    return {"class": class_results, "cap": cap_results}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Evaluate CLIP checkpoint on class and caption evaluation suites with MRL classification and retrieval support.")
+    parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file")
+    parser.add_argument("--output", type=str, default=None, help="Output HTML path")
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--image_size", type=int, default=224)
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument("--mrl_dims", type=int, nargs="+", default=[64, 128, 256], help="List of MRL dimensions to evaluate")
+    parser.add_argument("--limit", type=int, default=None, help="Subsample each dataset to N pairs (fast iteration)")
+    args = parser.parse_args()
+
+    device = torch.device(args.device) if args.device else (torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+
+    print(f"Loading checkpoint: {args.ckpt_path}")
+    backend = checkpoint_backend(args.ckpt_path)
+    # the image normalisation must match what the checkpoint was trained with
+    mean, std = (CLIP_MEAN, CLIP_STD) if backend == "laion" else (IMAGENET_MEAN, IMAGENET_STD)
+    print(f"Backend: {backend} -> {'CLIP' if backend == 'laion' else 'ImageNet'} normalisation")
+    model, tokenizer = load_eval_model(args.ckpt_path, device)
+
     output_path = args.output or f"eval_report_{Path(args.ckpt_path).stem}_mrl.html"
-    generate_html_report(args.ckpt_path, BENCHMARK_ROOT, class_results, cap_results, args.mrl_dims, output_path)
+    run_eval(model, tokenizer, device, output_path, args.batch_size, args.image_size, args.mrl_dims,
+             mean=mean, std=std, limit=args.limit, ckpt_label=args.ckpt_path)
 
 
 if __name__ == "__main__":

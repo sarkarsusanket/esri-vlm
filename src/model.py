@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+# os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,3,1,2")
 
 from collections import OrderedDict
 from typing import Dict, Tuple, Union, Optional
@@ -155,14 +155,52 @@ class QuickGELU(nn.Module):
         return x * torch.sigmoid(1.702 * x)
 
 
-class ResidualAttentionBlock(nn.Module):
+class LinearAttention(nn.Module):
+    """Self/cross attention with separate q / k / v / out ``nn.Linear`` projections.
+
+    Mathematically identical to ``nn.MultiheadAttention`` (whose packed ``in_proj_weight`` is the
+    vertical stack of the three projection weights), but the projections are plain ``nn.Linear``
+    modules. That matters for PEFT: it cannot attach LoRA to the q/k/v inside a packed
+    ``nn.MultiheadAttention`` in_proj, and MHA's internal forward reads ``out_proj.weight``
+    directly, which silently bypasses a LoRA wrapper around ``out_proj``. With decomposed
+    linears, ``q_proj / k_proj / v_proj / out_proj`` are all first-class LoRA targets.
+    """
+
     def __init__(self, d_model: int, n_head: int):
         super().__init__()
-        self.attn = nn.MultiheadAttention(d_model, n_head)
+        if d_model % n_head != 0:
+            raise ValueError(f"n_head={n_head} must divide d_model={d_model}")
+        self.n_head = n_head
+        self.head_dim = d_model // n_head
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+    def forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                attn_mask: torch.Tensor = None, need_weights: bool = False):
+        # (L, N, D) layout, as used by the repo's Transformer blocks
+        L, N, D = query.shape
+
+        def split(t: torch.Tensor) -> torch.Tensor:
+            # (L, N, D) -> (N, H, L, E) for scaled_dot_product_attention
+            return t.view(L, N, self.n_head, self.head_dim).permute(1, 2, 0, 3)
+
+        attn = F.scaled_dot_product_attention(
+            split(self.q_proj(query)), split(self.k_proj(key)), split(self.v_proj(value)),
+            attn_mask=attn_mask, is_causal=False)
+        out = self.out_proj(attn.permute(2, 0, 1, 3).reshape(L, N, D))
+        return out, None  # (out, attn_weights) mirroring nn.MultiheadAttention
+
+
+class ResidualAttentionBlock(nn.Module):
+    def __init__(self, d_model: int, n_head: int, act: nn.Module = None):
+        super().__init__()
+        self.attn = LinearAttention(d_model, n_head)
         self.ln_1 = LayerNorm(d_model)
         self.mlp = nn.Sequential(OrderedDict([
             ("c_fc", nn.Linear(d_model, d_model * 4)),
-            ("gelu", QuickGELU()),
+            ("gelu", act if act is not None else QuickGELU()),
             ("c_proj", nn.Linear(d_model * 4, d_model))
         ]))
         self.ln_2 = LayerNorm(d_model)
@@ -177,20 +215,27 @@ class ResidualAttentionBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, width: int, layers: int, heads: int):
+    def __init__(self, width: int, layers: int, heads: int, act: nn.Module = None,
+                 checkpoint: bool = False):
         super().__init__()
         self.width = width
         self.layers = layers
-        self.resblocks = nn.Sequential(*[ResidualAttentionBlock(width, heads) for _ in range(layers)])
+        self.resblocks = nn.Sequential(*[ResidualAttentionBlock(width, heads, act=act) for _ in range(layers)])
+        # activation (gradient) checkpointing: trade ~20-30% recompute for a large drop in the
+        # per-layer activation memory kept for backward (train mode only)
+        self.checkpoint = checkpoint
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor = None):
         for block in self.resblocks:
-            x = block(x, attn_mask)
+            if self.checkpoint and self.training and torch.is_grad_enabled():
+                x = torch.utils.checkpoint.checkpoint(block, x, attn_mask, use_reentrant=False)
+            else:
+                x = block(x, attn_mask)
         return x
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, input_resolution: int, patch_size: int, width: int, layers: int, heads: int, in_channels: int, output_dim: int):
+    def __init__(self, input_resolution: int, patch_size: int, width: int, layers: int, heads: int, in_channels: int, output_dim: int, act: nn.Module = None, checkpoint: bool = False):
         super().__init__()
         self.input_resolution = input_resolution
         self.output_dim = output_dim
@@ -201,12 +246,12 @@ class VisionTransformer(nn.Module):
         self.positional_embedding = nn.Parameter(scale * torch.randn((input_resolution // patch_size) ** 2 + 1, width))
         self.ln_pre = LayerNorm(width)
 
-        self.transformer = Transformer(width, layers, heads)
+        self.transformer = Transformer(width, layers, heads, act=act, checkpoint=checkpoint)
 
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
 
-    def forward(self, x: torch.Tensor, return_patches: bool = False):
+    def forward(self, x: torch.Tensor, return_patches: bool = False, return_pre: bool = False):
         x = self.conv1(x)
         x = x.reshape(x.shape[0], x.shape[1], -1)
         x = x.permute(0, 2, 1)
@@ -218,11 +263,15 @@ class VisionTransformer(nn.Module):
         x = self.transformer(x)
         x = x.permute(1, 0, 2)
 
+        pre = x[:, 0] if return_pre else None  # last hidden CLS state, before ln_post / proj
+
         if return_patches:
             # LayerNorm is per token, so ln_post(x)[:, 0] == ln_post(x[:, 0]): the CLS output is unchanged.
             x = self.ln_post(x)
             if self.proj is not None:
                 x = x @ self.proj
+            if return_pre:
+                return x[:, 0], x[:, 1:], pre
             return x[:, 0], x[:, 1:]  # (B, D) CLS, (B, num_patches, D) patch tokens in the joint space
 
         x = self.ln_post(x[:, 0, :])
@@ -230,11 +279,13 @@ class VisionTransformer(nn.Module):
         if self.proj is not None:
             x = x @ self.proj
 
+        if return_pre:
+            return x, pre
         return x
 
 
 class TextTransformer(nn.Module):
-    def __init__(self, vocab_size: int, embed_dim: int, context_length: int, transformer_width: int, transformer_heads: int, transformer_layers: int):
+    def __init__(self, vocab_size: int, embed_dim: int, context_length: int, transformer_width: int, transformer_heads: int, transformer_layers: int, act: nn.Module = None, checkpoint: bool = False):
         super().__init__()
         self.context_length = context_length
         self.token_embedding = nn.Embedding(vocab_size, transformer_width)
@@ -243,7 +294,7 @@ class TextTransformer(nn.Module):
 
         self.text_projection = nn.Parameter(torch.empty(transformer_width, embed_dim))
 
-        self.transformer = Transformer(transformer_width, transformer_layers, transformer_heads)
+        self.transformer = Transformer(transformer_width, transformer_layers, transformer_heads, act=act, checkpoint=checkpoint)
 
         nn.init.normal_(self.token_embedding.weight, std=0.02)
         nn.init.normal_(self.positional_embedding, std=0.01)
@@ -295,8 +346,20 @@ class OpenAICLIP(nn.Module):
         logit_scale_init: float = float(np.log(1 / 0.07)),
         use_logit_bias: bool = False,
         logit_bias_init: float = -10.0,
+        # FFN activation: "quick" = QuickGELU (OpenAI CLIP), "standard" = nn.GELU (open_clip / LAION CLIP)
+        gelu: str = "quick",
+        # activation checkpointing of the transformer blocks (train mode): big memory saving,
+        # ~20-30% extra compute
+        checkpoint: bool = False,
     ):
         super().__init__()
+
+        if gelu == "quick":
+            act: nn.Module = QuickGELU()
+        elif gelu == "standard":
+            act = nn.GELU()
+        else:
+            raise ValueError(f"gelu must be 'quick' or 'standard', got {gelu!r}")
 
         if isinstance(vision_layers, (tuple, list)):
             vision_heads = vision_width * 32 // 64
@@ -318,6 +381,8 @@ class OpenAICLIP(nn.Module):
                 heads=vision_heads,
                 output_dim=embed_dim,
                 in_channels=in_channels,
+                act=act,
+                checkpoint=checkpoint,
             )
 
         self.transformer = TextTransformer(
@@ -327,6 +392,8 @@ class OpenAICLIP(nn.Module):
             transformer_width=transformer_width,
             transformer_heads=transformer_heads,
             transformer_layers=transformer_layers,
+            act=act,
+            checkpoint=checkpoint,
         )
 
         self.logit_scale = nn.Parameter(torch.ones([]) * logit_scale_init)
@@ -409,12 +476,52 @@ def convert_weights(model: nn.Module):
     model.apply(_convert_weights_to_fp16)
 
 
-def build_model(state_dict: dict):
+def _remap_openai_state_dict(state_dict: dict) -> dict:
+    """Canonical OpenAI-CLIP layout -> this repo's OpenAICLIP layout.
+
+    Two differences from the canonical layout:
+    1. The repo's TextTransformer lives at ``OpenAICLIP.transformer`` and nests its own
+       Transformer blocks at ``TextTransformer.transformer``, so text-tower keys need one
+       extra ``transformer.`` level.
+    2. The repo's attention (LinearAttention) has decomposed q / k / v / out linears, so the
+       packed ``attn.in_proj_{weight,bias}`` matrices (vertical stack of the three
+       projections) are split into the three ``nn.Linear`` weights / biases.
+    """
+    staged: dict = {}
+    for k, v in state_dict.items():
+        if k.startswith("transformer.resblocks."):
+            staged["transformer.transformer." + k[len("transformer.") :]] = v
+        elif k in ("positional_embedding", "text_projection") or k.startswith(
+            ("token_embedding.", "ln_final.")
+        ):
+            staged["transformer." + k] = v
+        else:
+            staged[k] = v
+
+    out: dict = {}
+    for k, v in staged.items():
+        # packed in_proj: vertical stack [Wq; Wk; Wv] along dim 0 (weight) / [bq; bk; bv] (bias)
+        if k.endswith(".attn.in_proj_weight") or k.endswith(".attn.in_proj_bias"):
+            suffix = ".attn.in_proj_weight" if k.endswith(".attn.in_proj_weight") else ".attn.in_proj_bias"
+            leaf = "weight" if suffix.endswith("weight") else "bias"
+            prefix = k[: -len(suffix)]
+            d = v.shape[0] // 3
+            out[prefix + f".attn.q_proj.{leaf}"] = v[:d]
+            out[prefix + f".attn.k_proj.{leaf}"] = v[d : 2 * d]
+            out[prefix + f".attn.v_proj.{leaf}"] = v[2 * d : 3 * d]
+        else:
+            out[k] = v
+    return out
+
+
+def build_model(state_dict: dict, gelu: str = "quick", checkpoint: bool = False):
     vit = "visual.proj" in state_dict
 
     if vit:
         vision_width = state_dict["visual.conv1.weight"].shape[0]
-        vision_layers = len([k for k in state_dict.keys() if k.startswith("visual.layer")])
+        vision_layers = len(
+            {k.split(".")[3] for k in state_dict if k.startswith("visual.transformer.resblocks.")}
+        )
         vision_patch_size = state_dict["visual.conv1.weight"].shape[-1]
         grid_size = round((state_dict["visual.positional_embedding"].shape[0] - 1) ** 0.5)
         image_resolution = vision_patch_size * grid_size
@@ -432,7 +539,7 @@ def build_model(state_dict: dict):
     vocab_size = state_dict["token_embedding.weight"].shape[0]
     transformer_width = state_dict["ln_final.weight"].shape[0]
     transformer_heads = transformer_width // 64
-    transformer_layers = len(set(k.split(".")[2]) for k in state_dict if k.startswith("transformer.resblocks"))
+    transformer_layers = len({k.split(".")[2] for k in state_dict if k.startswith("transformer.resblocks")})
 
     model = OpenAICLIP(
         embed_dim=embed_dim,
@@ -445,14 +552,18 @@ def build_model(state_dict: dict):
         transformer_width=transformer_width,
         transformer_heads=transformer_heads,
         transformer_layers=transformer_layers,
+        gelu=gelu,
+        checkpoint=checkpoint,
     )
 
     for key in ["input_resolution", "context_length", "vocab_size"]:
         if key in state_dict:
             del state_dict[key]
 
-    convert_weights(model)
-    model.load_state_dict(state_dict)
+    # do NOT call convert_weights(model) here: it would cast every parameter to fp16 and
+    # load_state_dict would then keep the fp16 dtype (copy_ casts to the destination), corrupting
+    # the fp32 weights coming from the checkpoint. Mixed precision is applied by the trainer.
+    model.load_state_dict(_remap_openai_state_dict(state_dict))
     return model.eval()
 
 
@@ -931,6 +1042,7 @@ class CLIP(nn.Module):
         return self.visual.dtype
 
     def encode_image(self, image, return_patches: bool = False):
+        self._last_image = image  # cached so encode_image_pre() can be called without re-passing the input
         return self.visual(image.type(self.dtype), return_patches=return_patches)
 
     def encode_text(self, tokens):
@@ -943,8 +1055,16 @@ class CLIP(nn.Module):
         return self.transformer.forward_emb(emb)
 
     # ---- pre-projector (backbone) features, for the relational loss -------------------------
-    def encode_image_pre(self, image) -> torch.Tensor:
-        """Pooled image backbone output before the linear probe, (B, hidden_dim)."""
+    def encode_image_pre(self, image=None) -> torch.Tensor:
+        """Pooled image backbone output before the linear probe, (B, hidden_dim).
+
+        ``image`` may be omitted after an ``encode_image`` call; the cached input is used then.
+        """
+        if image is None:
+            if getattr(self, "_last_image", None) is None:
+                raise RuntimeError("encode_image_pre() with no argument needs a prior encode_image() "
+                                   "call in the same step")
+            image = self._last_image
         return self.visual.encode_pre(image)
 
     def encode_text_pre(self, tokens) -> torch.Tensor:
@@ -952,6 +1072,230 @@ class CLIP(nn.Module):
         if isinstance(tokens, dict):
             return self.transformer.forward_pre(tokens["input_ids"], tokens["attention_mask"])
         return self.transformer.forward_pre(tokens)
+
+    def forward(self, image, text):
+        image_features = self.encode_image(image)
+        text_features = self.encode_text(text)
+
+        image_features = image_features / image_features.norm(dim=1, keepdim=True)
+        text_features = text_features / text_features.norm(dim=1, keepdim=True)
+
+        logits_per_image = self.logits(image_features, text_features)
+        logits_per_text = logits_per_image.t()
+
+        return logits_per_image, logits_per_text
+
+    def logits(self, image_features, text_features):
+        """exp(scale) * <img, txt> (+ bias) for already L2-normalised features, shape (N_img, N_txt)."""
+        logits = self.logit_scale.exp() * image_features @ text_features.t()
+        if self.logit_bias is not None:
+            logits = logits + self.logit_bias
+        return logits
+
+# =============================================================================
+# LAION CLIP ViT (B/32, B/16) as a live, trainable backbone.
+#
+# The vision transformer and the text transformer come from ONE LAION CLIP
+# checkpoint (loaded through open_clip and rebuilt into this repo's OpenAICLIP,
+# whose VisionTransformer already projects the CLS token AND every patch token
+# through ``visual.proj`` when ``return_patches=True``). The shared space is the
+# checkpoint's native 512-d projection space and ``logit_scale`` is the value the
+# checkpoint itself learned.
+# =============================================================================
+
+LAION_CLIP_NAMES = {
+    "laion/CLIP-ViT-B-32-laion2B-s34B-b79K": "ViT-B/32",
+    "laion/CLIP-ViT-B-16-laion2B-s34B-b88K": "ViT-B/16",
+}
+
+
+class OpenClipTokenizer:
+    """HF-style wrapper around open_clip's CLIP BPE tokenizer for the collator / trainer.
+
+    open_clip's ``SimpleTokenizer(texts, context_length)`` already returns ``input_ids``
+    ``(N, L)`` long tensors (SOT at position 0, EOT after the last token, right-padded with
+    0), which is exactly what this repo's TextTransformer expects: the EOS state is read with
+    ``argmax`` (EOT id 49407 is above every padding id) and padding is token 0.
+    """
+
+    def __init__(self, tokenizer, context_length: int, eos_token_id: int, vocab_size: int):
+        self._tokenizer = tokenizer
+        self.context_length = context_length
+        self.pad_token_id = 0
+        self.pad_token = 0
+        self.eos_token_id = eos_token_id
+        self.eos_token = eos_token_id
+        self.vocab_size = vocab_size
+
+    @classmethod
+    def from_pretrained(cls, model_name: str, cache_dir: Optional[str] = None):
+        import open_clip
+        hf_name = model_name if model_name.startswith("hf-hub:") else "hf-hub:" + model_name
+        tok = open_clip.get_tokenizer(hf_name)
+        return cls(tok, context_length=int(tok.context_length),
+                   eos_token_id=int(tok.eot_token_id), vocab_size=int(tok.vocab_size))
+
+    def __call__(self, texts, padding: bool = True, truncation: bool = True,
+                 max_length: Optional[int] = None, return_tensors: Optional[str] = None, **kwargs):
+        if isinstance(texts, str):
+            texts = [texts]
+        # never exceed the tower's context length (77): longer sequences would overflow the
+        # positional embedding even if a larger context_length was passed in
+        max_len = min(int(max_length or self.context_length), self.context_length)
+        ids = self._tokenizer(texts, context_length=max_len)
+        out = {"input_ids": ids, "attention_mask": (ids != 0).long()}
+        if return_tensors == "np":
+            return {k: v.numpy() for k, v in out.items()}
+        return out  # return_tensors="pt" (the default callers use)
+
+    def decode(self, ids, skip_special_tokens: bool = True, **kwargs) -> str:
+        """Decode a single sequence of token ids back to text (HF-style, for inspection)."""
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        if skip_special_tokens:
+            ids = [int(t) for t in ids
+                   if int(t) not in (0, self._tokenizer.sot_token_id, self._tokenizer.eot_token_id)]
+        return self._tokenizer.decode(ids)
+
+
+def load_laion_clip(model_name: str, cache_dir: Optional[str] = None,
+                    checkpoint: bool = False) -> OpenAICLIP:
+    """Load a LAION CLIP checkpoint (via open_clip) into this repo's OpenAICLIP.
+
+    The weights are the canonical OpenAI-CLIP state dict; ``build_model`` maps them onto the
+    repo's tower layout (decomposed attention linears, nested text transformer) with the
+    standard GELU the LAION checkpoints were trained with. ``checkpoint`` enables activation
+    checkpointing of the transformer blocks (train mode) to cut activation memory.
+    """
+    import open_clip
+    if model_name not in LAION_CLIP_NAMES:
+        raise ValueError(f"unsupported LAION CLIP model {model_name!r}; expected one of "
+                         f"{sorted(LAION_CLIP_NAMES)}")
+    hf_name = model_name if model_name.startswith("hf-hub:") else "hf-hub:" + model_name
+    oc_model, _, _ = open_clip.create_model_and_transforms(hf_name, cache_dir=cache_dir,
+                                                           device="cpu")
+    clip = build_model(dict(oc_model.state_dict()), gelu="standard", checkpoint=checkpoint)
+    del oc_model
+    return clip
+
+
+class LaionCLIP(nn.Module):
+    """A LAION CLIP ViT (B/32 or B/16) serving as both the image and the text backbone.
+
+    In place of the DINOv2 + Qwen towers of :class:`CLIP`: the image tower is the checkpoint's
+    vision transformer and the text tower its text transformer; each token (CLS and every
+    patch) is projected through ``visual.proj`` into the 512-d shared space.
+
+    Two unfreeze modes (``unfreeze``):
+
+    * ``"full"`` -- every parameter (both towers + the learned ``logit_scale``) is trainable,
+      i.e. open continued pretraining of the whole CLIP;
+    * ``"peft"`` -- the base weights are frozen and PEFT LoRA adapters are attached to the
+      q/k/v/out projections and the MLPs of every block (partial fine-tuning); ``logit_scale``
+      stays trainable in both modes.
+
+    The interface mirrors :class:`CLIP` (``encode_image`` / ``encode_text`` / ``logits`` /
+    ``encode_*_pre``), so the trainer's loss code is backend-agnostic.
+    """
+
+    def __init__(self, model_name: str = "laion/CLIP-ViT-B-16-laion2B-s34B-b88K",
+                 unfreeze: str = "full",
+                 peft_r: int = 16, peft_alpha: int = 32, peft_dropout: float = 0.05,
+                 peft_targets: str = "all",
+                 cache_dir: Optional[str] = None,
+                 gradient_checkpointing: bool = True,
+                 use_logit_bias: bool = False, logit_bias_init: float = -10.0):
+        super().__init__()
+        if model_name not in LAION_CLIP_NAMES:
+            raise ValueError(f"unsupported LAION CLIP model {model_name!r}; expected one of "
+                             f"{sorted(LAION_CLIP_NAMES)}")
+        if unfreeze not in ("full", "peft"):
+            raise ValueError(f"unfreeze must be 'full' or 'peft', got {unfreeze!r}")
+        if peft_targets not in ("all", "mlp"):
+            raise ValueError(f"peft_targets must be 'all' or 'mlp', got {peft_targets!r}")
+
+        # activation checkpointing is on by default: it only costs ~20-30% recompute in train
+        # mode and is the standard way to fit CLIP continued-pretraining into H100-sized batches
+        clip = load_laion_clip(model_name, cache_dir=cache_dir, checkpoint=gradient_checkpointing)
+        self.unfreeze = unfreeze
+        self.visual = clip.visual        # VisionTransformer (CLS + patch tokens -> visual.proj)
+        self.transformer = clip.transformer  # TextTransformer (EOS state -> text_projection)
+        self.logit_scale = clip.logit_scale  # the scale the checkpoint itself learned
+        del clip
+
+        self.patch_grid = int(round((self.visual.positional_embedding.shape[0] - 1) ** 0.5))
+        self.hidden_dim = int(self.visual.positional_embedding.shape[1])
+        self.embed_dim = int(self.visual.proj.shape[1])
+        self.context_length = int(self.transformer.positional_embedding.shape[0])
+        self._last_pre_img: Optional[torch.Tensor] = None
+
+        if use_logit_bias:
+            self.logit_bias = nn.Parameter(torch.ones([]) * logit_bias_init)
+        else:
+            self.register_parameter("logit_bias", None)
+
+        if unfreeze == "peft":
+            from peft import LoraConfig, get_peft_model
+            targets = (["c_fc", "c_proj"] if peft_targets == "mlp"
+                       else ["q_proj", "k_proj", "v_proj", "out_proj", "c_fc", "c_proj"])
+            cfg = LoraConfig(r=peft_r, lora_alpha=peft_alpha, lora_dropout=peft_dropout,
+                             bias="none", target_modules=targets)
+            peft_model = get_peft_model(self, cfg)  # injects the LoRA layers into self in-place
+            del peft_model  # keep only the injected layers; self is the trainable module tree
+            # PEFT froze every non-LoRA parameter; the learned temperature stays trainable
+            self.logit_scale.requires_grad_(True)
+        else:
+            for p in self.parameters():
+                p.requires_grad_(True)
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.visual.conv1.weight.dtype
+
+    def encode_image(self, image: torch.Tensor, return_patches: bool = False):
+        """Projected CLS ``(B, embed_dim)``; with ``return_patches=True`` also the patch tokens
+        ``(B, P, embed_dim)`` -- every token through ``visual.proj`` (the joint space)."""
+        out = self.visual(image.type(self.dtype), return_patches=return_patches, return_pre=True)
+        if return_patches:
+            cls, patches, pre = out
+        else:
+            cls, pre = out
+        self._last_pre_img = pre.detach()
+        return (cls, patches) if return_patches else cls
+
+    def encode_image_pre(self, image=None) -> torch.Tensor:
+        """Last-layer CLS hidden state ``(B, hidden_dim)`` before ``ln_post`` / ``proj``.
+
+        Without an argument the value cached by the last ``encode_image`` of this step is
+        returned (zero extra compute); with one, the tower is run for it.
+        """
+        if image is None:
+            if self._last_pre_img is None:
+                raise RuntimeError("encode_image_pre() with no argument needs a prior "
+                                   "encode_image() call in the same step")
+            return self._last_pre_img
+        return self.visual(image.type(self.dtype), return_pre=True)[1]
+
+    def encode_text(self, tokens) -> torch.Tensor:
+        """Projected EOS state ``(B, embed_dim)`` for tokenised CLIP text (ids or ids/mask dict)."""
+        ids = tokens["input_ids"] if isinstance(tokens, dict) else tokens
+        return self.transformer(ids)
+
+    def encode_text_emb(self, emb: torch.Tensor) -> torch.Tensor:
+        raise ValueError("LaionCLIP encodes tokenised text; precomputed text embeddings are not "
+                         "supported (use image_backend='dinov2' with precomputed_text=True)")
+
+    def encode_text_pre(self, tokens) -> torch.Tensor:
+        """Pooled (EOS) hidden state before ``text_projection``, ``(B, text_width)``, detached."""
+        ids = tokens["input_ids"] if isinstance(tokens, dict) else tokens
+        tt = self.transformer
+        x = tt.token_embedding(ids)
+        seq_len = x.shape[1]
+        x = x + tt.positional_embedding[:seq_len].to(x.dtype)
+        attn_mask = tt.build_attention_mask(seq_len, x.device)
+        x = tt.transformer(x.permute(1, 0, 2), attn_mask).permute(1, 0, 2)
+        x = tt.ln_final(x)
+        return x[torch.arange(x.shape[0], device=x.device), ids.argmax(dim=-1)].detach()
 
     def forward(self, image, text):
         image_features = self.encode_image(image)

@@ -1,0 +1,154 @@
+# =============================================================================
+# LAION CLIP ViT-B/16 as the live, trainable image+text backbone.
+#
+# Instead of projecting frozen DINOv2/Qwen embeddings, ONE LAION CLIP checkpoint
+# serves both towers: the vision transformer's CLS token AND every patch token are
+# projected through visual.proj (768 -> 512 joint space), the text transformer's EOS
+# state through text_projection, and the checkpoint's own learned logit_scale sets
+# the temperature. Text is tokenised with the CLIP BPE tokenizer (context 77).
+#
+# Unfreeze modes (model.laion_unfreeze):
+#   full : every parameter trainable -> open continued pretraining of the whole CLIP
+#   peft : base frozen + LoRA on q/k/v/out + MLPs (laion_peft_targets) -> partial
+#          fine-tuning; logit_scale stays trainable
+#
+# Same loss suite as the DINOv2 run: global / translated (+consistency) / dense
+# (sentences + hard negatives + counterfactual margin + threshold) / dense_cap /
+# dense_cap_cf (whole paragraph vs whole counterfactual paragraph) / keywords /
+# regions / uniformity / silhouette / relational.
+#
+# Run: cd src && python main.py --config config-laion.yaml [overrides...]
+# =============================================================================
+
+# ---- Weights & Biases tracking
+use_wandb: true
+wandb_project: "esri-vlm"
+wandb_entity: null
+wandb_tags:  "laion,clip-vit-b16,continued-pretrain,multilingual,regionloss,keywordloss,mrl"
+wandb_offline: false
+wandb_every_n_steps: 100
+
+# ---- per-epoch visualisation (src/epoch_viz.py, rank 0 only)
+# writes <run>/epoch_viz/epoch=<k>/ {heatmaps.html, img*.png, eval.html}; epoch=0 is the
+# untouched "weights as-is" state. The N sample images are fixed for the whole run.
+viz_enabled: false
+viz_n_images: 10          # sample images, one row each in heatmaps.html
+viz_seed: 0               # fixes the sample pick (resumable across runs)
+viz_max_keywords: 8       # heatmaps per image (its own caption keywords)
+viz_eval_batch_size: 64
+viz_eval_limit: null      # null = full image-class + image-cap benchmarks; int N = first N
+                          # pairs per dataset for a fast ~1-5 min smoke eval
+
+# ---- checkpoints
+ckpt_path: "/home/susanket/esri-vlm/esri-vlm/9ldpkcbj/checkpoints/epoch=9-step=86730.ckpt"                # exact resume
+init_ckpt_path: null           # warm start (weights only)
+
+model:
+  # ---- LAION CLIP backend
+  image_backend: laion
+  laion_clip_name: "laion/CLIP-ViT-B-16-laion2B-s34B-b88K"   # or laion/CLIP-ViT-B-32-laion2B-s34B-b79K
+  laion_unfreeze: full           # full (open continued pretrain) | peft (LoRA partial fine-tuning)
+  laion_peft_r: 16
+  laion_peft_alpha: 32
+  laion_peft_dropout: 0.05
+  laion_peft_targets: all        # all = q/k/v/out + MLPs, mlp = MLPs only
+  gradient_checkpointing: true   # activation checkpointing of both towers: B=128 peak ~8.6 GB
+                                 # (vs ~21 GB without) at a ~20-30% recompute cost; required on
+                                 # shared H100s where other tenants can occupy 60+ GB
+  # dinov2-backend keys below are IGNORED in laion mode (kept for clarity)
+  text_model_name: "Qwen/Qwen3-Embedding-0.6B"
+  image_model_name: "dinov2_vits14"
+  text_pooling: "last_eos"
+  freeze_text_tower: false       # ignored: laion unfreezing is controlled by laion_unfreeze
+  freeze_image_tower: false      # ignored
+  precomputed_image: false       # REQUIRED false: the LAION vision tower runs live on pixels
+  precomputed_text: false        # REQUIRED false: the LAION text tower runs live on tokens
+
+  # ---- shared space (fixed by the LAION checkpoint: 512 dims, context 77)
+  embed_dim: 512
+  projection_type: linear_probe  # ignored: the checkpoint's visual.proj / text_projection are the projections
+  image_resolution: 224
+  vision_patch_size: 16          # B/16 -> 14x14 = 196 patch tokens (B/32 -> 32, 7x7 = 49)
+  context_length: 77             # CLIP BPE context length
+  # continued pretraining of an already-trained CLIP: much smaller LR than the probe runs
+  # (peft mode: 1e-4 is a reasonable LoRA LR)
+  learning_rate: 1e-5
+  weight_decay: 0.1
+  warmup_steps: 2000
+
+  # ---- losses (same suite as the DINOv2 config)
+  loss_type: clip                # clip | siglip (siglip adds the learnable logit bias;
+                                 # the checkpoint's own logit_scale is kept in both cases)
+  use_mrl: true                  # Matryoshka over the 512-d space (full width always included)
+  mrl_dims: [64, 128, 256]       # nested prefixes; 512 is added automatically
+  use_masks: true                # region loss: masked patches (live patch tokens) <-> keyword text
+  use_hard_negatives: true       # dense hard negatives: rule-based mutations of the sentences
+                                 # (no precomputed cf states in laion mode)
+  use_keywords: true             # keyword groups, tokenised by the CLIP text tower
+                                 # (keyword_eos Qwen sums do NOT apply to the LAION space)
+  w_global: 1.0
+  w_translated: 0.8              # translated summary (caption-xx.parquet translated_col)
+  w_translated_consistency: 0.5
+  w_dense: 1.0
+  w_dense_cap: 1.0
+  w_dense_cap_cf: 1.0            # whole dense paragraph (pos) vs whole counterfactual paragraph (neg)
+  w_region: 1.0
+  w_counter: 1.0
+  counter_margin: 0.5
+  counter_tau: 0.1
+  w_threshold: 1.0
+  threshold_pos: 0.8
+  threshold_neg: 0.7
+  w_uniform: 0.8
+  w_silhouette: 0.5
+  w_relational: 0.8              # pre-/post text_projection structure matching (live states)
+  relational_pairing: perm
+  relational_squared: true
+  region_min_coverage: 0.1
+  text_cache_size: 0             # unused in laion mode
+
+data:
+  data_dir: "/data/susanket/vlm/datav2/"   # image-xx.parquet (image_bytes), caption-xx.parquet,
+                                           # masks/ (cf_dense_caption + translated_col columns are read
+                                           # straight from the parquet when present)
+  image_col: "image_bytes"   # read live (precomputed_image=false)
+  # B=128/GPU with gradient checkpointing: ~8.6 GB peak per GPU (bench: src/tests/bench_step.py),
+  # 4x H100 -> effective batch 512. If a GPU is shared with a heavy tenant, drop to 64.
+  batch_size: 128
+  # 16 workers saturates the H100 (steady-state ~4-6k samples/s after the page cache warms;
+  # more workers give no gain). Needs the small row groups from preprocess/rewrite_row_groups.py
+  # (the original 54-575 MB row groups capped the pipeline at ~11 samples/s).
+  num_workers: 16
+  val_fraction: 0.1
+  split_seed: 0
+  zoom_filter: null
+  # dense captions / hard negatives (rule-based mutations in laion mode)
+  dense_max_sentences: 5
+  hard_neg_per_image: 4
+  hard_neg_mut_count: 1
+  hard_neg_hardness: 0.5
+  # keyword groups
+  keyword_subsets: 2
+  keyword_negs: 2
+  keyword_hard_negs: 1
+  keyword_hard_neg_swap: 1
+  # regions
+  mask_subdir: "masks"
+  max_regions_per_image: 8
+  region_template: "{}"
+  keyword_emb_dir: null        # REQUIRED null in laion mode: keywords are tokenised, not EOS-summed
+  # augmentation (applied to the live pixels)
+  crop_scale: [0.5, 1.0]
+  hflip_prob: 0.0
+  # per-worker LRU of decoded row-group columns: 14 files are accessed randomly, so keep
+  # a generous working set in RAM (32 groups x ~4 MB x 16 workers ~= 2 GB total)
+  row_group_cache: 32
+
+trainer:
+  accelerator: auto
+  devices: auto
+  # 6.0M samples / effective batch 512 ~= 11.7k steps/epoch; at ~0.7 s/step (4x B=128)
+  # one epoch ~= 2.3 h + ~0.5 h per-epoch viz/eval. Adjust to taste.
+  max_epochs: 200
+  precision: bf16-mixed
+  accumulate_grad_batches: 1    # batch_size x devices = 128 x 4 = 512 effective

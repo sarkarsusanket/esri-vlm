@@ -37,6 +37,12 @@ selected sentence rows and ``hard_neg_emb`` (M, H) the counterfactual rows of
 precomputed yet simply yield neither ``cf_cap_emb`` nor a negative). Records without a
 ``summary/<stem>.npy`` are skipped. Keyword / region strings stay in the samples; the collator
 turns them into precomputed EOS sums when a ``keyword_eos/`` lookup is configured.
+
+With ``precomputed_text=False`` (live, tokenised text backends such as the LAION CLIP text tower)
+the samples carry the raw strings instead: ``summary``, ``dense_text`` + ``dense`` sentences +
+``hard_negs`` (rule-based mutations), and when the caption parquet has the columns ``translated``
+(the foreign-language summary) and ``cf_text`` (the whole counterfactual paragraph). The collator
+tokenises them with the backend's own tokenizer.
 """
 from __future__ import annotations
 
@@ -60,6 +66,12 @@ from utils.text import parse_key_elements, split_sentences, split_sentences_exac
 # ImageNet statistics, matching the DINOv2 image tower's preprocessing.
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+# CLIP statistics, matching the LAION CLIP (and OpenAI CLIP) image tower's preprocessing.
+# Use these for `SampleConfig.img_mean / img_std` when the image backend is a CLIP vision
+# transformer (image_backend='laion').
+CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
 # columns of preprocess/precompute_eos.py (only `summary` is required for a record to be usable,
 # it feeds the global loss; dense/cf embeddings are optional per record)
@@ -86,6 +98,11 @@ class Record(NamedTuple):
     key_elements: Tuple[str, ...]
     mask_keywords: Optional[Tuple[str, ...]]  # None -> no mask entry for this image
     cls_row: int = -1  # row inside cls-xx.npy (cls_only mode), else -1
+    # raw caption strings, only used when text is NOT precomputed (live tokenised backends,
+    # e.g. the LAION CLIP text tower): the whole counterfactual paragraph and the
+    # foreign-language summary. "" when the caption parquet has no such column / the row is empty.
+    cf_dense_caption: str = ""
+    translated: str = ""
 
 
 @dataclass
@@ -201,9 +218,16 @@ class ShardIndex:
             self.shards.append(ShardInfo(name, p, self.root / mask_subdir / f"mask-{name}",
                                          rg_ends, emb_dir, cap_dir, text_stems))
 
-            caps = pd.read_parquet(cap_path, columns=["file_name", "summary", "dense_caption", "key_elements"])
-            for fn, summ, dense, ke in zip(caps["file_name"], caps["summary"], caps["dense_caption"],
-                                           caps["key_elements"]):
+            # optional raw caption strings for live (tokenised) text backends; older repos may not
+            # have the columns at all, so read them only when present
+            cap_schema = set(pq.ParquetFile(cap_path).schema_arrow.names)
+            cap_cols = ["file_name", "summary", "dense_caption", "key_elements"] + [
+                c for c in ("cf_dense_caption", "translated_col") if c in cap_schema]
+            caps = pd.read_parquet(cap_path, columns=cap_cols)
+            cf_list = caps["cf_dense_caption"].tolist() if "cf_dense_caption" in caps else [""] * len(caps)
+            tr_list = caps["translated_col"].tolist() if "translated_col" in caps else [""] * len(caps)
+            for r, (fn, summ, dense, ke) in enumerate(zip(caps["file_name"], caps["summary"],
+                                                          caps["dense_caption"], caps["key_elements"])):
                 fn = str(fn)
                 row = row_of.get(fn)
                 if row is None:
@@ -224,10 +248,13 @@ class ShardIndex:
                     continue
                 mk = mask_map.get(fn)
                 n_masked += mk is not None
+                cf, tr = cf_list[r], tr_list[r]
                 self.records.append(Record(
                     sid, row, fn, summ.strip(), dense if isinstance(dense, str) else "",
                     tuple(parse_key_elements(ke)), mk,
-                    cls_row_of.get(Path(fn).stem, -1) if cls_only else -1))
+                    cls_row_of.get(Path(fn).stem, -1) if cls_only else -1,
+                    cf.strip() if isinstance(cf, str) else "",
+                    tr.strip() if isinstance(tr, str) else ""))
 
         if verbose:
             print(f"[ShardIndex] {len(self.shards)} shards, {len(self.records)} samples "
@@ -380,6 +407,10 @@ class SampleConfig:
     train: bool = True
     crop_scale: Tuple[float, float] = (0.5, 1.0)
     hflip_prob: float = 0.0
+    # pixel normalisation of live (non-precomputed) images: the ImageNet statistics (MEAN/STD)
+    # match DINOv2; set img_mean/img_std to CLIP_MEAN/CLIP_STD for the LAION CLIP backend
+    img_mean: Optional[np.ndarray] = None
+    img_std: Optional[np.ndarray] = None
     use_dense: bool = True
     dense_max_sentences: int = 8
     # optional translated summary embeddings (`caption-xx/translated_col/`); only ~30% of the
@@ -516,7 +547,9 @@ class SampleBuilder:
             img = img.crop((l, t, l + cw, t + ch)).resize((res, res), Image.Resampling.BICUBIC)
             if flip:
                 img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            arr = (np.asarray(img, dtype=np.float32) / 255.0 - MEAN) / STD
+            mean = np.asarray(cfg.img_mean, np.float32) if cfg.img_mean is not None else MEAN
+            std = np.asarray(cfg.img_std, np.float32) if cfg.img_std is not None else STD
+            arr = (np.asarray(img, dtype=np.float32) / 255.0 - mean) / std
             out = {"image": np.ascontiguousarray(arr.transpose(2, 0, 1)), "summary": rec.summary,
                    "dense": [], "dense_text": "", "hard_negs": [], "keywords": [], "region_kws": [],
                    "region_cov": np.zeros((0, self.grid, self.grid), np.float32)}
@@ -524,20 +557,29 @@ class SampleBuilder:
         if self.index.precomputed_text:
             # summary / dense / counterfactual embeddings come from caption-xx/ .npy files
             self._add_text_embs(out, rec, cfg, rng)
-        elif cfg.use_dense:
-            out["dense_text"] = rec.dense_caption.strip()
-            sents = split_sentences(rec.dense_caption)
-            if len(sents) > cfg.dense_max_sentences:
-                sents = [sents[i] for i in sorted(rng.sample(range(len(sents)), cfg.dense_max_sentences))]
-            out["dense"] = sents
-            if cfg.use_hard_negatives and sents:
-                gen = self._generator()
-                picks = rng.sample(sents, min(cfg.hard_neg_per_image, len(sents)))
-                for s in picks:
-                    r = gen.generate(s, mut_count=cfg.hard_neg_mut_count, rng=rng)
-                    # a "negative" identical to the positive would be a false negative: drop it
-                    if r["n_mutations"] > 0 and r["negative"].strip() != s.strip():
-                        out["hard_negs"].append(r["negative"].strip())
+        else:
+            # live (tokenised) text backends (e.g. LAION CLIP): the raw caption strings go through
+            # the model's own text tower, so the sample carries them and the collator tokenises.
+            if cfg.use_translated and rec.translated:
+                out["translated"] = rec.translated
+            if cfg.use_dense:
+                # whole counterfactual paragraph (negative twin of dense_text); "" rows are dropped
+                # by the collator and flagged off via cf_cap_valid
+                if rec.cf_dense_caption:
+                    out["cf_text"] = rec.cf_dense_caption
+                out["dense_text"] = rec.dense_caption.strip()
+                sents = split_sentences(rec.dense_caption)
+                if len(sents) > cfg.dense_max_sentences:
+                    sents = [sents[i] for i in sorted(rng.sample(range(len(sents)), cfg.dense_max_sentences))]
+                out["dense"] = sents
+                if cfg.use_hard_negatives and sents:
+                    gen = self._generator()
+                    picks = rng.sample(sents, min(cfg.hard_neg_per_image, len(sents)))
+                    for s in picks:
+                        r = gen.generate(s, mut_count=cfg.hard_neg_mut_count, rng=rng)
+                        # a "negative" identical to the positive would be a false negative: drop it
+                        if r["n_mutations"] > 0 and r["negative"].strip() != s.strip():
+                            out["hard_negs"].append(r["negative"].strip())
 
         if cfg.use_keywords:
             # the keywords that are actually present in this image; ClipCollator turns them into

@@ -13,6 +13,22 @@ init_ckpt_path: null           # warm start / "starter": loads ONLY model weight
                                # scheduler and epoch (use this to fine-tune from another run)
 
 model:
+  # ---- image/text backend
+  # dinov2: DINOv2 image tower + Qwen text tower (optionally with precomputed embeddings)
+  # laion:  one LAION CLIP ViT as BOTH towers, always live and trainable (continued
+  #         pretraining) - needs precomputed_image=false, precomputed_text=false,
+  #         embed_dim=512, context_length<=77, and a matching vision_patch_size
+  #         (16 for B/16 -> 14x14 patches, 32 for B/32 -> 7x7). See config-laion.yaml.
+  image_backend: dinov2
+  laion_clip_name: "laion/CLIP-ViT-B-16-laion2B-s34B-b88K"  # or laion/CLIP-ViT-B-32-laion2B-s34B-b79K
+  # laion unfreeze mode:
+  #   full: every parameter trainable (open continued pretraining of the whole CLIP)
+  #   peft: base frozen + LoRA adapters (partial fine-tuning), logit_scale stays trainable
+  laion_unfreeze: full
+  laion_peft_r: 16
+  laion_peft_alpha: 32
+  laion_peft_dropout: 0.05
+  laion_peft_targets: all        # all = q/k/v/out projections + MLPs, mlp = MLPs only
   # ---- pretrained towers (embeddings are just projected into the shared space)
   text_model_name: "Qwen/Qwen3-Embedding-0.6B"
   image_model_name: "dinov2_vits14"     # loaded from facebookresearch/dinov2 via torch.hub
@@ -83,7 +99,7 @@ model:
                                # text; unused when precomputed_text=true; 0 disables
 
 data:
-  data_dir: "/data/susanket/vlm/images3"   # image-xx.parquet, image-xx/<stem>.npy (DINOv2 embs),
+  data_dir: "/data/susanket/vlm/datav2"   # image-xx.parquet, image-xx/<stem>.npy (DINOv2 embs),
                                           # caption-xx.parquet, masks/, keyword_eos/
   image_col: "image_bytes"   # only read when precomputed_image is false
   batch_size: 1024

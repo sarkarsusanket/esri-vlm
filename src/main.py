@@ -1,5 +1,9 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+# os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,3,1,2")
+
+"""
+Train it with this: python src/main.py --config src/config-laion.yaml --trainer.devices=4 --data.batch_size=200
+"""
 
 import csv
 import math
@@ -16,7 +20,7 @@ from lightning.pytorch.cli import LightningCLI
 from lightning.pytorch.callbacks import Callback
 from transformers import AutoTokenizer
 
-from model import CLIP
+from model import CLIP, LaionCLIP, OpenClipTokenizer
 from loss import (
     build_pair_loss,
     CounterfactualMarginLoss,
@@ -34,7 +38,23 @@ torch.set_float32_matmul_precision("high")
 class CLIPLightningModule(pl.LightningModule):
     def __init__(
         self,
-        # pretrained towers
+        # image / text backend: "dinov2" = DINOv2 image tower + Qwen text tower (optionally with
+        # precomputed embeddings); "laion" = one LAION CLIP ViT as BOTH towers, always live and
+        # trainable (continued pretraining), with its own BPE tokenizer
+        image_backend: str = "dinov2",
+        laion_clip_name: str = "laion/CLIP-ViT-B-16-laion2B-s34B-b88K",
+        # LAION unfreeze mode: "full" = every parameter trainable (open continued pretraining);
+        # "peft" = base frozen + LoRA adapters (partial fine-tuning)
+        laion_unfreeze: str = "full",
+        laion_peft_r: int = 16,
+        laion_peft_alpha: int = 32,
+        laion_peft_dropout: float = 0.05,
+        laion_peft_targets: str = "all",  # "all" = q/k/v/out + MLPs, "mlp" = MLPs only
+        # activation (gradient) checkpointing of the LAION CLIP transformer blocks: trade
+        # ~20-30% recompute for a large activation-memory saving so big batches fit; no-op
+        # for the dinov2 backend (its towers are the frozen DINOv2/Qwen wrappers)
+        gradient_checkpointing: bool = True,
+        # pretrained towers (dinov2 backend)
         text_model_name: str = "Qwen/Qwen3-Embedding-0.6B",
         image_model_name: str = "dinov2_vits14",
         text_pooling: str = "last_eos",
@@ -103,43 +123,87 @@ class CLIPLightningModule(pl.LightningModule):
 
         self.save_hyperparameters()
 
-        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, padding_side="left")
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+        if image_backend not in ("dinov2", "laion"):
+            raise ValueError(f"image_backend must be 'dinov2' or 'laion', got {image_backend!r}")
+        laion = image_backend == "laion"
 
-        # SigLIP: scale = log(10), learnable bias = -10 (paper init); CLIP: scale = log(1/0.07), no bias
-        logit_kwargs = (dict(logit_scale_init=math.log(10.0), use_logit_bias=True, logit_bias_init=-10.0)
-                        if loss_type == "siglip" else {})
+        if laion:
+            # the LAION CLIP towers run live on tokenised text / pixels: precomputed feeds are a
+            # DINOv2/Qwen artifact and the shared space is the checkpoint's fixed 512 dims
+            if precomputed_image:
+                raise ValueError("image_backend='laion' runs the LAION CLIP vision tower live; "
+                                 "set precomputed_image=false")
+            if precomputed_text:
+                raise ValueError("image_backend='laion' runs the LAION CLIP text tower live; "
+                                 "set precomputed_text=false")
+            if embed_dim != 512:
+                raise ValueError("the LAION CLIP shared space is fixed at 512 dims; set embed_dim=512")
+            if context_length > 77:
+                raise ValueError("the LAION CLIP text context is 77 tokens; set context_length=77 "
+                                 "(or lower)")
+            for d in (mrl_dims or []):
+                if int(d) > 512:
+                    raise ValueError(f"mrl_dims entries must be <= 512 for the LAION CLIP shared "
+                                     f"space, got {d}")
+            if laion_unfreeze not in ("full", "peft"):
+                raise ValueError(f"laion_unfreeze must be 'full' or 'peft', got {laion_unfreeze!r}")
 
-        # With precomputed text every group (including keywords and regions, whose EOS states are
-        # summed on the data side) goes through `encode_text_emb`, so the frozen Qwen backbone is
-        # never called and loading its weights would only waste time and memory.
-        auto_text_backbone = not precomputed_text
-        needs_text_backbone = auto_text_backbone if load_text_backbone is None else bool(load_text_backbone)
-        if not needs_text_backbone and not precomputed_text:
-            raise ValueError("load_text_backbone=False requires precomputed_text=True")
+        if laion:
+            # one LAION CLIP ViT as BOTH the image and the text backbone; the CLS token and every
+            # patch token are projected through visual.proj into the 512-d shared space.
+            # `laion_unfreeze` selects full continued pretraining ("full") or PEFT LoRA partial
+            # fine-tuning ("peft"); the checkpoint's own learned logit_scale is kept (a SigLIP
+            # bias is added only when loss_type='siglip').
+            self.tokenizer = OpenClipTokenizer.from_pretrained(laion_clip_name)
+            self.model = LaionCLIP(
+                model_name=laion_clip_name,
+                unfreeze=laion_unfreeze,
+                peft_r=laion_peft_r,
+                peft_alpha=laion_peft_alpha,
+                peft_dropout=laion_peft_dropout,
+                peft_targets=laion_peft_targets,
+                gradient_checkpointing=gradient_checkpointing,
+                use_logit_bias=(loss_type == "siglip"),
+            )
+        else:
+            self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, padding_side="left")
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        self.model = CLIP(
-            embed_dim=embed_dim,
-            image_resolution=image_resolution,
-            text_model_name=text_model_name,
-            image_model_name=image_model_name,
-            text_pooling=text_pooling,
-            context_length=context_length,
-            freeze_text_tower=freeze_text_tower,
-            freeze_image_tower=freeze_image_tower,
-            precomputed_image=precomputed_image,
-            precomputed_text=precomputed_text,
-            load_text_backbone=needs_text_backbone,
-            pad_token_id=self.tokenizer.pad_token_id,
-            text_cache_size=text_cache_size,
-            projection_type=projection_type,
-            projection_dropout=projection_dropout,
-            projection_num_layers=projection_num_layers,
-            projection_num_heads=projection_num_heads,
-            projection_ff_dim=projection_ff_dim,
-            **logit_kwargs,
-        )
+            # SigLIP: scale = log(10), learnable bias = -10 (paper init); CLIP: scale = log(1/0.07), no bias
+            logit_kwargs = (dict(logit_scale_init=math.log(10.0), use_logit_bias=True,
+                                 logit_bias_init=-10.0) if loss_type == "siglip" else {})
+
+            # With precomputed text every group (including keywords and regions, whose EOS states
+            # are summed on the data side) goes through `encode_text_emb`, so the frozen Qwen
+            # backbone is never called and loading its weights would only waste time and memory.
+            auto_text_backbone = not precomputed_text
+            needs_text_backbone = (auto_text_backbone if load_text_backbone is None
+                                   else bool(load_text_backbone))
+            if not needs_text_backbone and not precomputed_text:
+                raise ValueError("load_text_backbone=False requires precomputed_text=True")
+
+            self.model = CLIP(
+                embed_dim=embed_dim,
+                image_resolution=image_resolution,
+                text_model_name=text_model_name,
+                image_model_name=image_model_name,
+                text_pooling=text_pooling,
+                context_length=context_length,
+                freeze_text_tower=freeze_text_tower,
+                freeze_image_tower=freeze_image_tower,
+                precomputed_image=precomputed_image,
+                precomputed_text=precomputed_text,
+                load_text_backbone=needs_text_backbone,
+                pad_token_id=self.tokenizer.pad_token_id,
+                text_cache_size=text_cache_size,
+                projection_type=projection_type,
+                projection_dropout=projection_dropout,
+                projection_num_layers=projection_num_layers,
+                projection_num_heads=projection_num_heads,
+                projection_ff_dim=projection_ff_dim,
+                **logit_kwargs,
+            )
         # print(self.model)
 
         self.pair_loss = build_pair_loss(loss_type)  # SigLIP or CLIP multi-positive contrastive
@@ -264,12 +328,14 @@ class CLIPLightningModule(pl.LightningModule):
         if ((h.w_global > 0 or h.w_translated_consistency > 0)
                 and ("global_emb" in batch or "global_tokens" in batch)):
             emb["global"] = self.text_group(batch, "global_emb", "global_tokens")
-        if (h.w_translated > 0 or h.w_translated_consistency > 0) and "translated_emb" in batch:
-            emb["translated"] = F.normalize(self.model.encode_text_emb(batch["translated_emb"]), dim=-1)
+        if (h.w_translated > 0 or h.w_translated_consistency > 0) \
+                and ("translated_emb" in batch or "translated_tokens" in batch):
+            emb["translated"] = self.text_group(batch, "translated_emb", "translated_tokens")
         if (h.w_dense_cap > 0 or h.w_dense_cap_cf > 0) and ("cap_emb" in batch or "cap_tokens" in batch):
             emb["cap"] = self.text_group(batch, "cap_emb", "cap_tokens")
-        if h.w_dense_cap_cf > 0 and "cf_cap_emb" in batch and "cap_emb" in batch:
-            emb["cf_cap"] = F.normalize(self.model.encode_text_emb(batch["cf_cap_emb"]), dim=-1)
+        if h.w_dense_cap_cf > 0 and "cap" in emb \
+                and ("cf_cap_emb" in batch or "cf_cap_tokens" in batch):
+            emb["cf_cap"] = self.text_group(batch, "cf_cap_emb", "cf_cap_tokens")
         if h.w_dense > 0 and ("dense_emb" in batch or "dense_tokens" in batch):
             emb["dense"] = self.text_group(batch, "dense_emb", "dense_tokens")
         if h.use_keywords and ("kw_emb" in batch or "kw_tokens" in batch):
@@ -288,17 +354,28 @@ class CLIPLightningModule(pl.LightningModule):
         if cf_valid is None:
             cf_valid = torch.ones(B, dtype=torch.bool, device=dev)
 
-        # ---- relational loss inputs: the *precomputed* pre-projector features ----------------
-        # These are the image CLS / caption EOS states read from the .npy files by the dataset;
-        # the backbone is never run again here. The post-projector vectors are reused from above.
-        pre_img = pre_txt = rel_key = None
+        # ---- relational loss inputs: the pre-projector (backbone) features -------------------
+        # Precomputed feeds: the image CLS / caption EOS states read from the .npy files by the
+        # dataset (the backbone is never run again). Live backends (laion, or dinov2 with live
+        # towers): the towers' own pre-projection states, detached. The post-projector vectors
+        # are reused from `emb` above.
+        pre_img = pre_txt = rel_key = rel_tokens = None
         if h.w_relational > 0:
             if "image_emb" in batch:
                 pre_img = self.model.encode_image_pre(batch["image_emb"])  # CLS slice, detached
+            else:
+                pre_img = self.model.encode_image_pre()  # cached from this step's encode_image
             # one whole-caption group per image: paragraph if available, else summary
-            rel_key = "cap" if "cap_emb" in batch else ("global" if "global_emb" in batch else None)
+            if "cap_emb" in batch or "cap_tokens" in batch:
+                rel_key = "cap"
+            elif "global_emb" in batch or "global_tokens" in batch:
+                rel_key = "global"
             if rel_key is not None:
-                pre_txt = batch[f"{rel_key}_emb"].detach()
+                if f"{rel_key}_emb" in batch:
+                    pre_txt = batch[f"{rel_key}_emb"].detach()
+                else:
+                    rel_tokens = batch[f"{rel_key}_tokens"]
+                    pre_txt = self.model.encode_text_pre(rel_tokens)
 
         def sl(x: torch.Tensor, d: int) -> torch.Tensor:
             # Matryoshka prefix: keep the first d dims and re-normalise (identity at full width)
@@ -395,7 +472,10 @@ class CLIPLightningModule(pl.LightningModule):
                 if pre_txt is not None and rel_key is not None:
                     post_txt = se.get(rel_key)
                     if post_txt is None:  # caption group not otherwise used at this weight
-                        post_txt = sl(F.normalize(self.model.encode_text_emb(pre_txt), dim=-1), d)
+                        if rel_tokens is not None:  # live text tower: run the tokens through it
+                            post_txt = sl(self.enc_text(rel_tokens), d)
+                        else:
+                            post_txt = sl(F.normalize(self.model.encode_text_emb(pre_txt), dim=-1), d)
                     t = self.relational_loss(pre_txt, post_txt)
                     rel = t if rel is None else rel + t
                 if rel is not None:
@@ -547,7 +627,23 @@ class MyLightningCLI(LightningCLI):
                             help="Run W&B offline (sync later with `wandb sync`)")
         parser.add_argument("--wandb_every_n_steps", type=int, default=50,
                             help="How often to sample GPU/CPU/RAM metrics")
+        # per-epoch keyword heatmaps + benchmark HTML next to the checkpoints (rank 0 only,
+        # needs a live-pixel backend) -- see src/epoch_viz.py
+        parser.add_argument("--viz_enabled", action="store_true",
+                            help="After each epoch (and at fit start): keyword heatmaps + eval.html")
+        parser.add_argument("--viz_n_images", type=int, default=10,
+                            help="Sample images per epoch, one row each in heatmaps.html")
+        parser.add_argument("--viz_seed", type=int, default=0,
+                            help="Seed for the sample pick (fixed for the whole run)")
+        parser.add_argument("--viz_max_keywords", type=int, default=8,
+                            help="Max keyword heatmaps per image")
+        parser.add_argument("--viz_eval_batch_size", type=int, default=64,
+                            help="Batch size for the per-epoch benchmark pass")
+        parser.add_argument("--viz_eval_limit", type=int, default=None,
+                            help="Subsample each benchmark dataset to N pairs (null = full)")
         # one source of truth: these are set under `model:` and forwarded to the datamodule
+        parser.link_arguments("model.image_backend", "data.image_backend")
+        parser.link_arguments("model.laion_clip_name", "data.laion_clip_name")
         parser.link_arguments("model.image_resolution", "data.image_resolution")
         parser.link_arguments("model.vision_patch_size", "data.patch_size")
         parser.link_arguments("model.context_length", "data.context_length")
@@ -590,13 +686,15 @@ class MetricsCSVCallback(Callback):
     def on_fit_start(self, trainer, pl_module):
         log_dir = trainer.log_dir or trainer.default_root_dir
         hp = pl_module.hparams
+        # the translated / cf-paragraph groups exist in every mode (precomputed `*_emb` or
+        # tokenised `*_tokens`, e.g. the LAION CLIP backend), so the weight alone gates the column
         components = [
             n for n, on in (
                 ("global", hp.w_global > 0),
-                ("translated", hp.w_translated > 0 and hp.precomputed_text),
-                ("translated_consistency", hp.w_translated_consistency > 0 and hp.precomputed_text),
+                ("translated", hp.w_translated > 0),
+                ("translated_consistency", hp.w_translated_consistency > 0),
                 ("dense_cap", hp.w_dense_cap > 0),
-                ("dense_cap_cf", hp.w_dense_cap_cf > 0 and hp.precomputed_text),
+                ("dense_cap_cf", hp.w_dense_cap_cf > 0),
                 ("dense", hp.w_dense > 0),
                 ("dense_counter", hp.w_dense > 0 and hp.w_counter > 0),
                 ("dense_threshold", hp.w_dense > 0 and hp.w_threshold > 0),
@@ -814,6 +912,19 @@ def cli_main(default_config_filename="./configs/default.yaml"):
     cli.trainer.callbacks.append(
         SystemMetricsCallback(every_n_steps=config.get("wandb_every_n_steps", 50))
     )
+
+    # per-epoch keyword heatmaps + benchmark HTML next to the checkpoints (rank 0 only).
+    # OFF by default: it needs a live-pixel backend (precomputed_image=false), so only the
+    # laion config opts in via `viz_enabled: true`.
+    from epoch_viz import EpochVizCallback
+    cli.trainer.callbacks.append(EpochVizCallback(
+        n_images=int(config.get("viz_n_images", 10)),
+        seed=int(config.get("viz_seed", 0)),
+        max_keywords=int(config.get("viz_max_keywords", 8)),
+        eval_batch_size=int(config.get("viz_eval_batch_size", 64)),
+        eval_limit=config.get("viz_eval_limit"),
+        enabled=bool(config.get("viz_enabled", False)),
+    ))
 
     dirname_cfg = Path(default_config_filename).parent
     dir_log_cfg = Path(cli.trainer.log_dir) / dirname_cfg

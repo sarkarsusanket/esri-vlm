@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+# os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,3,1,2")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # tokenizing happens inside dataloader workers
 
 import bisect
@@ -16,7 +16,7 @@ from transformers import AutoTokenizer
 
 import lightning.pytorch as pl
 
-from shards import SampleBuilder, SampleConfig, ShardIndex, SkipSample
+from shards import CLIP_MEAN, CLIP_STD, SampleBuilder, SampleConfig, ShardIndex, SkipSample
 from utils.text import build_unique
 
 
@@ -104,6 +104,9 @@ class ClipCollator:
         translated_emb  (T, H)                         precomputed foreign-language summary embeddings, one row
         translated_img  (T,) long                      per record that has one (~30%); translated_img[t] is the
                                                          image row the translation belongs to
+        translated_tokens (T, L)                       the same group tokenised (live text backends, e.g. LAION CLIP)
+        cf_cap_tokens   (B, L)                         whole counterfactual paragraph tokenised (live text
+                                                         backends); cf_cap_valid marks which rows carry a real one
         dense_tokens    (Ud, L)                        UNIQUE dense sentences (tokenised mode), followed by
         dense_pos       (B, Ud) bool                   the hard-negative sentences; pos[i, u] = sentence u
         dense_neg       (B, Ud) bool                   is one of image i's sentences
@@ -358,6 +361,28 @@ class ClipCollator:
             out["dense_pos"] = pos
             out["dense_neg"] = neg
 
+        # ---- translated summary (tokenised mode): compact bank of the rows that carry one,
+        # mirroring `translated_emb` / `translated_img` of the precomputed path
+        if "summary_emb" not in samples[0]:
+            rows: List[str] = []
+            imgs: List[int] = []
+            for i, s in enumerate(samples):
+                t = (s.get("translated") or "").strip()
+                if t:
+                    rows.append(t)
+                    imgs.append(i)
+            if rows:
+                out["translated_tokens"] = self.tokenize(rows)
+                out["translated_img"] = torch.tensor(imgs, dtype=torch.long)
+
+            # ---- whole counterfactual paragraph (tokenised mode): one row per image, valid rows
+            # marked like `cf_cap_valid` of the precomputed path (invalid rows are never read)
+            if any((s.get("cf_text") or "").strip() for s in samples):
+                out["cf_cap_tokens"] = self.tokenize(
+                    [((s.get("cf_text") or s.get("summary") or "").strip()) for s in samples])
+                out["cf_cap_valid"] = torch.tensor(
+                    [bool((s.get("cf_text") or "").strip()) for s in samples], dtype=torch.bool)
+
         # ---- keywords: positive combinations, absent-keyword negatives, swapped hard negatives
         keyword_store = self._keywords()
         if any(s["keywords"] for s in samples):
@@ -405,6 +430,10 @@ class CLIPDataModule(pl.LightningDataModule):
         val_fraction: float = 0.1,
         split_seed: int = 0,
         zoom_filter: Optional[int] = None,
+        # image / text backend: "dinov2" (DINOv2 + Qwen, optionally precomputed) or
+        # "laion" (one LAION CLIP ViT as both towers, always live). Linked from model.image_backend.
+        image_backend: str = "dinov2",
+        laion_clip_name: str = "laion/CLIP-ViT-B-16-laion2B-s34B-b88K",
         # linked from the model section in main.py (do not set them under `data:`)
         image_resolution: int = 224,
         patch_size: int = 32,
@@ -448,8 +477,15 @@ class CLIPDataModule(pl.LightningDataModule):
         if self.index is not None:
             return
         h = self.hparams
+        laion = h.image_backend == "laion"
+        if laion and (h.precomputed_image or h.precomputed_text):
+            raise ValueError("image_backend='laion' trains the CLIP towers live; set "
+                             "precomputed_image=false and precomputed_text=false")
+
+        # keyword / region EOS sums are Qwen states (precompute_keyword.py): they only make sense
+        # with the dinov2 backend. The LAION text tower tokenises keyword / region strings itself.
         keyword_emb_dir = None
-        if h.use_keywords or h.use_masks:
+        if not laion and (h.use_keywords or h.use_masks):
             keyword_emb_dir = Path(h.keyword_emb_dir or "keyword_eos")
             if not keyword_emb_dir.is_absolute():
                 keyword_emb_dir = Path(h.data_dir) / keyword_emb_dir
@@ -471,10 +507,16 @@ class CLIPDataModule(pl.LightningDataModule):
         n_val = int(len(perm) * h.val_fraction)
         val_idx, train_idx = np.sort(perm[:n_val]), np.sort(perm[n_val:])
 
+        # pixel normalisation must match the image tower: ImageNet stats for DINOv2, CLIP stats
+        # for the LAION CLIP vision transformer
+        img_mean = CLIP_MEAN if laion else None
+        img_std = CLIP_STD if laion else None
+
         def cfg(train: bool) -> SampleConfig:
             return SampleConfig(
                 image_resolution=h.image_resolution, patch_size=h.patch_size, train=train,
                 crop_scale=tuple(h.crop_scale), hflip_prob=h.hflip_prob,
+                img_mean=img_mean, img_std=img_std,
                 use_dense=h.use_dense, dense_max_sentences=h.dense_max_sentences,
                 use_translated=h.use_translated,
                 use_hard_negatives=h.use_hard_negatives and h.use_dense,
@@ -487,20 +529,29 @@ class CLIPDataModule(pl.LightningDataModule):
 
         self.train_dataset = AerialClipDataset(SampleBuilder(self.index, cfg(True)), train_idx)
         self.val_dataset = AerialClipDataset(SampleBuilder(self.index, cfg(False)), val_idx)
-        tokenizer = AutoTokenizer.from_pretrained(h.tokenizer_name, padding_side="left")
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
+        if laion:
+            # the LAION CLIP BPE tokenizer (SOT/EOT + right padding), matching the text tower
+            from model import OpenClipTokenizer
+            tokenizer = OpenClipTokenizer.from_pretrained(h.laion_clip_name)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(h.tokenizer_name, padding_side="left")
+            if tokenizer.pad_token is None:
+                tokenizer.pad_token = tokenizer.eos_token
         self.collator = ClipCollator(
             tokenizer, h.context_length, h.image_resolution // h.patch_size,
             h.keyword_subsets, h.keyword_negs, h.keyword_hard_negs, h.keyword_hard_neg_swap,
             h.region_template, keyword_emb_dir)
 
     def train_dataloader(self) -> DataLoader:
-        return DataLoader(self.train_dataset, batch_size=self.hparams.batch_size,
-                          num_workers=self.hparams.num_workers, shuffle=True, pin_memory=True,
-                          drop_last=True, collate_fn=self.collator)
+        h = self.hparams
+        return DataLoader(self.train_dataset, batch_size=h.batch_size,
+                          num_workers=h.num_workers, shuffle=True, pin_memory=True,
+                          drop_last=True, collate_fn=self.collator,
+                          persistent_workers=h.num_workers > 0, prefetch_factor=2)
 
     def val_dataloader(self) -> DataLoader:
-        return DataLoader(self.val_dataset, batch_size=self.hparams.batch_size,
-                          num_workers=self.hparams.num_workers, shuffle=False, pin_memory=True,
-                          collate_fn=self.collator)
+        h = self.hparams
+        return DataLoader(self.val_dataset, batch_size=h.batch_size,
+                          num_workers=h.num_workers, shuffle=False, pin_memory=True,
+                          collate_fn=self.collator,
+                          persistent_workers=h.num_workers > 0, prefetch_factor=2)

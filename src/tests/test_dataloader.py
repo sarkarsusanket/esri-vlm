@@ -89,6 +89,8 @@ def datamodule_kwargs(cfg: dict, args) -> dict:
         num_workers=0,  # keep workers out of the way so printing/ordering is deterministic
         val_fraction=d.get("val_fraction", 0.1),
         split_seed=d.get("split_seed", 0),
+        image_backend=m.get("image_backend", "dinov2"),
+        laion_clip_name=m.get("laion_clip_name", "laion/CLIP-ViT-B-16-laion2B-s34B-b88K"),
         image_resolution=m.get("image_resolution", 224),
         patch_size=m.get("vision_patch_size", 14),
         context_length=m.get("context_length", 256),
@@ -167,6 +169,11 @@ def show_raw_sample(dataset, k: int, show_image: bool) -> None:
     elif neg_rows is not None and len(neg_rows):
         print(f"  hard negs    : {len(neg_rows)} counterfactual embedding(s) "
               f"{tuple(neg_rows.shape)} (cf_dense_caption rows; text not loaded)")
+
+    if s.get("translated"):
+        print(f"  translated   : {s['translated']!r}  (foreign-language summary, live text)")
+    if s.get("cf_text"):
+        print(f"  cf paragraph : {s['cf_text']!r}  (whole counterfactual paragraph, live text)")
 
     if s["keywords"]:
         print(f"  keywords     : {s['keywords']}")
@@ -296,9 +303,9 @@ def main() -> None:
         sys.exit(f"data_dir not found: {kw['data_dir']!r} (set data.data_dir or pass --data-dir)")
 
     hr(f"config {args.config}")
-    for key in ("data_dir", "image_resolution", "patch_size", "context_length", "precomputed_image",
-                "precomputed_text", "use_masks", "use_dense", "use_keywords", "use_hard_negatives",
-                "keyword_emb_dir", "batch_size"):
+    for key in ("data_dir", "image_backend", "image_resolution", "patch_size", "context_length",
+                "precomputed_image", "precomputed_text", "use_masks", "use_dense", "use_keywords",
+                "use_hard_negatives", "keyword_emb_dir", "batch_size"):
         print(f"  {key:20s} {kw[key]}")
 
     print("\nbuilding index / tokenizer ... (this scans the caption shards)")

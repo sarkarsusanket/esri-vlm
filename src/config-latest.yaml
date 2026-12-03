@@ -3,13 +3,13 @@ seed_everything: 0
 trainer:
   accelerator: auto
   strategy: auto
-  devices: auto
+  devices: '4'
   num_nodes: 1
   precision: bf16-mixed
   logger: null
   callbacks: null
   fast_dev_run: false
-  max_epochs: 30
+  max_epochs: 200
   min_epochs: null
   max_steps: -1
   min_steps: null
@@ -39,31 +39,39 @@ trainer:
   plugins: null
   sync_batchnorm: false
   reload_dataloaders_every_n_epochs: 0
-  default_root_dir: /home/susanket/esri-vlm/ablations/zoom18
+  default_root_dir: null
   enable_autolog_hparams: true
   model_registry: null
 model:
+  image_backend: laion
+  laion_clip_name: laion/CLIP-ViT-B-16-laion2B-s34B-b88K
+  laion_unfreeze: full
+  laion_peft_r: 16
+  laion_peft_alpha: 32
+  laion_peft_dropout: 0.05
+  laion_peft_targets: all
+  gradient_checkpointing: true
   text_model_name: Qwen/Qwen3-Embedding-0.6B
   image_model_name: dinov2_vits14
   text_pooling: last_eos
-  freeze_text_tower: true
-  freeze_image_tower: true
-  precomputed_image: true
-  precomputed_text: true
+  freeze_text_tower: false
+  freeze_image_tower: false
+  precomputed_image: false
+  precomputed_text: false
   load_text_backbone: null
-  embed_dim: 256
-  projection_type: mlp
+  embed_dim: 512
+  projection_type: linear_probe
   projection_dropout: 0.0
   projection_num_layers: 1
   projection_num_heads: 8
   projection_ff_dim: 1024
   image_resolution: 224
-  vision_patch_size: 14
-  context_length: 256
-  learning_rate: 0.0005
+  vision_patch_size: 16
+  context_length: 77
+  learning_rate: 1.0e-05
   weight_decay: 0.1
   warmup_steps: 2000
-  loss_type: siglip
+  loss_type: clip
   use_mrl: true
   mrl_dims:
   - 64
@@ -92,15 +100,15 @@ model:
   relational_squared: true
   region_min_coverage: 0.1
   tokenizer_name: Qwen/Qwen3-Embedding-0.6B
-  text_cache_size: 50000
+  text_cache_size: 0
 data:
-  data_dir: /data/susanket/vlm/images3
+  data_dir: /data/susanket/vlm/datav2/
   image_col: image_bytes
-  batch_size: 1024
-  num_workers: 30
+  batch_size: 130
+  num_workers: 16
   val_fraction: 0.1
   split_seed: 0
-  zoom_filter: 18
+  zoom_filter: null
   dense_max_sentences: 5
   hard_neg_per_image: 4
   hard_neg_mut_count: 1
@@ -112,20 +120,26 @@ data:
   mask_subdir: masks
   max_regions_per_image: 8
   region_template: '{}'
-  keyword_emb_dir: keyword_eos
+  keyword_emb_dir: null
   crop_scale:
   - 0.5
   - 1.0
   hflip_prob: 0.0
-  row_group_cache: 4
+  row_group_cache: 32
 watchmodel: false
-ckpt_path: null
+ckpt_path: /home/susanket/esri-vlm/esri-vlm/9ldpkcbj/checkpoints/epoch=9-step=86730.ckpt
 init_ckpt_path: null
 use_wandb: true
-wandb_project: esri-vlm-ablations
+wandb_project: esri-vlm
 wandb_entity: null
-wandb_tags: zoom18,ablation
+wandb_tags: laion,clip-vit-b16,continued-pretrain,multilingual,regionloss,keywordloss,mrl
 wandb_offline: false
 wandb_every_n_steps: 100
+viz_enabled: false
+viz_n_images: 10
+viz_seed: 0
+viz_max_keywords: 8
+viz_eval_batch_size: 64
+viz_eval_limit: null
 optimizer: null
 lr_scheduler: null

@@ -131,6 +131,30 @@ def test_tokenised_mode_unchanged():
     assert batch["dense_neg"][0].sum() == 1                  # one mutated twin
 
 
+def test_tokenised_translated_and_cf_groups():
+    """Live text backends: translated + whole-cf-paragraph groups are tokenised,
+    mirroring the precomputed *_emb layout (row map / validity mask)."""
+    coll = ClipCollator(StubTokenizer(), context_length=8, grid=2)
+    s0 = base(0, dense=["sent a."], dense_text="sent a.",
+              translated="trad 0", cf_text="cf para 0")
+    s1 = base(1, dense=["sent b."], dense_text="sent b.")
+    s2 = base(2, dense=["sent c."], dense_text="sent c.",
+              translated="trad 2", cf_text="cf para 2")
+    batch = coll([s0, s1, s2])
+
+    assert "translated_tokens" in batch and "translated_emb" not in batch
+    assert batch["translated_tokens"]["input_ids"].shape[0] == 2
+    assert batch["translated_img"].tolist() == [0, 2]
+    assert "cf_cap_tokens" in batch and "cf_cap_emb" not in batch
+    assert batch["cf_cap_tokens"]["input_ids"].shape[0] == 3   # one row per image
+    assert batch["cf_cap_valid"].tolist() == [True, False, True]
+
+    # nothing anywhere -> the groups are absent (loss silently skipped)
+    batch2 = coll([base(3)])
+    assert "translated_tokens" not in batch2 and "translated_img" not in batch2
+    assert "cf_cap_tokens" not in batch2 and "cf_cap_valid" not in batch2
+
+
 def test_precomputed_keyword_sums():
     """Keyword combinations and region texts use the summed individual EOS rows."""
     words = ["kw0a", "kw0b", "kw1a", "kw1b", "other a", "other b", "other c", "road"]
@@ -161,7 +185,8 @@ def test_precomputed_keyword_sums():
 def run_all():
     for fn in (test_precomputed_dense_group, test_precomputed_cf_paragraph_group,
                test_precomputed_translated_group, test_precomputed_empty_dense_group,
-               test_tokenised_mode_unchanged, test_precomputed_keyword_sums):
+               test_tokenised_mode_unchanged, test_tokenised_translated_and_cf_groups,
+               test_precomputed_keyword_sums):
         fn()
         print("PASS", fn.__name__)
 

@@ -23,7 +23,7 @@ Speedups over the old per-image implementation
 
 Run (examples)
     python preprocess/generate_sam_masks.py /data/susanket/vlm/images3
-    python preprocess/generate_sam_masks.py /data/susanket/vlm/images3 --gpus 1,2
+    python preprocess/generate_sam_masks.py /data/susanket/vlm/datav2 --gpus 1,2
     python preprocess/generate_sam_masks.py /data/susanket/vlm/images3 --shards 00 --limit 100
     python preprocess/generate_sam_masks.py /data/susanket/vlm/images3 --batch-size 16 --procs 8
 
@@ -70,7 +70,7 @@ def parse_args():
                     help="Worker processes (default: one per visible GPU).")
     ap.add_argument("--gpus", default=None,
                     help="Comma list of logical GPU ids (default: all visible).")
-    ap.add_argument("--batch-size", type=int, default=64,
+    ap.add_argument("--batch-size", type=int, default=128,
                     help="Images per GPU chunk; grounding batches keyword groups within it.")
     ap.add_argument("--mask-size", type=int, default=256,
                     help="Longest mask side (0 = keep original image resolution).")
