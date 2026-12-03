@@ -37,7 +37,7 @@ from lightning.pytorch.callbacks import Callback, LearningRateMonitor, ModelChec
 from lightning.pytorch.cli import LightningCLI  # noqa: E402
 
 from loss import build_pair_loss  # noqa: E402
-from model import build_projection  # noqa: E402
+from model import build_projection, resolve_projection_type  # noqa: E402
 from sft.data import SFTDataModule  # noqa: E402
 from sft.loader import load_pretrained_clip  # noqa: E402
 
@@ -124,17 +124,23 @@ class SFTModel(pl.LightningModule):
         if img.shape[0] != txt.shape[0]:
             raise ValueError(f"image/text feature rows differ: {img.shape[0]} vs {txt.shape[0]}")
 
+        # Checkpoints may use an asymmetric type (e.g. transformer_image: 2-layer transformer on
+        # the image head, linear probe on the text head); resolve it the same way CLIP does so
+        # both heads match the pretrained run instead of both being built with one head type.
         projection_type = hp.get("projection_type", "linear_probe")
+        img_type, txt_type, img_num_layers = resolve_projection_type(
+            projection_type, num_layers=int(hp.get("projection_num_layers", 1)))
         head_kwargs = dict(
-            projection_type=projection_type,
             dropout=float(hp.get("projection_dropout", 0.0)),
-            num_layers=int(hp.get("projection_num_layers", 1)),
             num_heads=int(hp.get("projection_num_heads", 8)),
             ff_dim=int(hp.get("projection_ff_dim", 1024)),
         )
         embed_dim = int(hp.get("embed_dim", 512))
-        self.image_proj = build_projection(img.shape[1], embed_dim, **head_kwargs)
-        self.text_proj = build_projection(txt.shape[1], embed_dim, **head_kwargs)
+        self.image_proj = build_projection(img.shape[1], embed_dim, projection_type=img_type,
+                                           num_layers=img_num_layers, **head_kwargs)
+        self.text_proj = build_projection(txt.shape[1], embed_dim, projection_type=txt_type,
+                                          num_layers=int(hp.get("projection_num_layers", 1)),
+                                          **head_kwargs)
         img_state = {k[len("visual.proj."):]: v for k, v in state.items()
                      if k.startswith("visual.proj.")}
         txt_state = {k[len("transformer.proj."):]: v for k, v in state.items()

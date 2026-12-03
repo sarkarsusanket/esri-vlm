@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,1,2,3")
 
 from collections import OrderedDict
 from typing import Dict, Tuple, Union, Optional
@@ -502,7 +502,32 @@ def pool_tokens(last_hidden_states: torch.Tensor, attention_mask: torch.Tensor,
     raise ValueError(f"Unsupported pooling mode '{pooling_mode}'.")
 
 
+# Per-tower head types understood by ``build_projection`` (same head can be built on either tower).
 PROJECTION_TYPES = ("linear_probe", "mlp", "transformer")
+
+# Model-level asymmetric projection types: one ``projection_type`` that resolves to a different
+# head per tower. Maps type -> (image head type, text head type, fixed image num_layers).
+ASYMMETRIC_PROJECTION_TYPES = {
+    # 2-layer transformer head on the image encoder; the text tower stays frozen-simple
+    # (frozen backbone + plain linear-probe head), so all new capacity lives on the image side.
+    "transformer_image": ("transformer", "linear_probe", 2),
+}
+
+
+def resolve_projection_type(projection_type: str, num_layers: int = 1) -> Tuple[str, str, int]:
+    """Resolve the model-level ``projection_type`` into per-tower heads.
+
+    Returns ``(image_type, text_type, image_num_layers)``. Symmetric types (``linear_probe``,
+    ``mlp``, ``transformer``) build the same head on both towers and keep the caller's
+    ``num_layers``; asymmetric types (e.g. ``transformer_image``) pin their own layer count.
+    """
+    if projection_type in ASYMMETRIC_PROJECTION_TYPES:
+        image_type, text_type, layers = ASYMMETRIC_PROJECTION_TYPES[projection_type]
+        return image_type, text_type, layers
+    if projection_type in PROJECTION_TYPES:
+        return projection_type, projection_type, num_layers
+    valid = PROJECTION_TYPES + tuple(ASYMMETRIC_PROJECTION_TYPES)
+    raise ValueError(f"unknown projection_type={projection_type!r}; expected one of {valid}")
 
 
 def _flatten_leading(x: torch.Tensor, fn):
@@ -543,15 +568,24 @@ class TransformerProjection(nn.Module):
 
     Each input vector is treated as a length-1 sequence. ``num_layers``/``num_heads``/
     ``ff_dim``/``dropout`` are configurable; independent weights per tower.
+
+    Because every token is its own independent length-1 sequence, the batch dim is pure
+    parallelism: the forward pass chunks it into ``max_attn_batch`` rows per SDPA call. This is
+    required, not just an optimisation — the SDPA CUDA kernels put the batch dim in a grid
+    dimension capped at 65535, so a single call with more (e.g. (B, P, D) image patches
+    flattened to (B*P, D), 1024*256 = 262144) fails the kernel launch with
+    ``cudaErrorInvalidValue`` ("CUDA error: invalid argument").
     """
 
     def __init__(self, input_dim: int, embed_dim: int, num_layers: int = 1,
-                 num_heads: int = 8, ff_dim: int = 1024, dropout: float = 0.0):
+                 num_heads: int = 8, ff_dim: int = 1024, dropout: float = 0.0,
+                 max_attn_batch: int = 32768):
         super().__init__()
         if embed_dim % num_heads != 0:
             raise ValueError(f"projection_num_heads={num_heads} must divide embed_dim={embed_dim}")
         if ff_dim <= 0:
             ff_dim = 4 * embed_dim
+        self.max_attn_batch = max(1, int(max_attn_batch))
         self.ln_in = nn.LayerNorm(input_dim)
         self.in_proj = nn.Linear(input_dim, embed_dim, bias=False)
         layer = nn.TransformerEncoderLayer(
@@ -569,9 +603,18 @@ class TransformerProjection(nn.Module):
         nn.init.normal_(self.in_proj.weight, std=0.02)
 
     def _forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.in_proj(self.ln_in(x)).unsqueeze(1)
-        h = self.encoder(h)
-        return self.ln_out(h.squeeze(1))
+        h = self.in_proj(self.ln_in(x))
+        n = h.shape[0]
+        if n > self.max_attn_batch:
+            # tokens are independent length-1 sequences: chunking is exact and keeps every
+            # SDPA call under the 65535 gridDim.y/z launch limit (see class docstring)
+            h = torch.cat([
+                self.encoder(h[i:i + self.max_attn_batch].unsqueeze(1)).squeeze(1)
+                for i in range(0, n, self.max_attn_batch)
+            ], dim=0)
+        else:
+            h = self.encoder(h.unsqueeze(1)).squeeze(1)
+        return self.ln_out(h)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return _flatten_leading(x, self._forward)
@@ -849,8 +892,9 @@ class CLIP(nn.Module):
 
     The image tower is DINOv2, the text tower is Qwen3-Embedding; each backbone output is
     projected into `embed_dim` by an independently parameterised head selected with
-    ``projection_type`` (``linear_probe``, residual ``mlp`` or ``transformer``). Backbones are
-    frozen by default.
+    ``projection_type`` (``linear_probe``, residual ``mlp``, ``transformer``, or the asymmetric
+    ``transformer_image``: a 2-layer ``transformer`` head on the image encoder while the text
+    tower keeps its plain ``linear_probe`` head). Backbones are frozen by default.
 
     With ``precomputed_image`` / ``precomputed_text`` the matching backbone is replaced by its
     precomputed outputs (DINOv2 tokens from ``generate_dino_emb.py`` / ``precompute_cls.py``,
@@ -875,7 +919,9 @@ class CLIP(nn.Module):
         pad_token_id: Optional[int] = None,
         text_cache_size: int = 50000,
         # projection head (independent weights for image and text)
-        projection_type: str = "linear_probe",  # linear_probe | mlp | transformer
+        projection_type: str = "linear_probe",  # linear_probe | mlp | transformer | transformer_image
+                                                 # (transformer_image: 2-layer transformer head on the image
+                                                 #  encoder, plain linear probe on the frozen text tower)
         projection_dropout: float = 0.0,
         projection_num_layers: int = 1,  # transformer only
         projection_num_heads: int = 8,   # transformer only (must divide embed_dim)
@@ -892,15 +938,20 @@ class CLIP(nn.Module):
                              "(precomputed embeddings cannot be fine-tuned)")
         self.precomputed_text = precomputed_text
 
+        # Asymmetric types (e.g. transformer_image) resolve to a different head per tower;
+        # symmetric types build the same head on both and keep the caller's num_layers.
+        image_proj_type, text_proj_type, image_num_layers = resolve_projection_type(
+            projection_type, num_layers=projection_num_layers)
+
         self.visual = DINOv2ImageTower(
             model_name=image_model_name,
             embed_dim=embed_dim,
             image_resolution=image_resolution,
             freeze=freeze_image_tower,
             precomputed=precomputed_image,
-            projection_type=projection_type,
+            projection_type=image_proj_type,
             projection_dropout=projection_dropout,
-            projection_num_layers=projection_num_layers,
+            projection_num_layers=image_num_layers,
             projection_num_heads=projection_num_heads,
             projection_ff_dim=projection_ff_dim,
         )
@@ -913,7 +964,7 @@ class CLIP(nn.Module):
             pad_token_id=pad_token_id,
             cache_size=text_cache_size,
             load_backbone=load_text_backbone,
-            projection_type=projection_type,
+            projection_type=text_proj_type,
             projection_dropout=projection_dropout,
             projection_num_layers=projection_num_layers,
             projection_num_heads=projection_num_heads,

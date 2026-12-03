@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,1,2,3")
 
 import torch
 from .main import CLIPLightningModule

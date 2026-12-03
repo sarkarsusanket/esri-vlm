@@ -1,8 +1,9 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,1,2,3")
 
 import csv
 import math
+import re
 import time
 import warnings
 from datetime import datetime
@@ -47,7 +48,7 @@ class CLIPLightningModule(pl.LightningModule):
                                                     # True -> load it (needed to encode raw text, e.g. eval)
         # model architecture
         embed_dim: int = 512,
-        projection_type: Literal["linear_probe", "mlp", "transformer"] = "linear_probe",
+        projection_type: Literal["linear_probe", "mlp", "transformer", "transformer_image"] = "linear_probe",
         projection_dropout: float = 0.0,
         projection_num_layers: int = 1,  # transformer only
         projection_num_heads: int = 8,   # transformer only (must divide embed_dim)
@@ -98,6 +99,13 @@ class CLIPLightningModule(pl.LightningModule):
         tokenizer_name: str = "Qwen/Qwen3-Embedding-0.6B",
         # LRU cache of frozen Qwen pooled states when text is encoded on the fly; 0 disables
         text_cache_size: int = 50000,
+        # periodic deep monitoring (rank 0, logged to W&B): per-objective loss values and
+        # weighted contributions, per-objective gradient norms + pairwise gradient cosines
+        # (do the objectives cooperate or fight?), embedding concentration histograms, patch
+        # collapse, in-batch recall@K (global + dense/patch) and mask mIoU
+        monitor_every_n_steps: int = 100,  # 0 disables
+        monitor_recall_ks: List[int] = (1, 10, 50),
+        monitor_grad_objectives: Optional[List[str]] = None,  # None -> every active objective
     ) -> None:
         super().__init__()
 
@@ -153,6 +161,7 @@ class CLIPLightningModule(pl.LightningModule):
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
         self.warmup_steps = warmup_steps
+        self._monitor_batches = 0  # training batches seen by this rank (monitoring cadence)
 
     def load_state_dict(self, state_dict, strict: bool = True):
         """Keep old checkpoints compatible when a frozen backbone is / is not instantiated.
@@ -249,6 +258,19 @@ class CLIPLightningModule(pl.LightningModule):
         dims = {int(d) for d in (h.mrl_dims or []) if 0 < int(d) <= full_dim}
         dims.add(full_dim)
         return sorted(dims)
+
+    @staticmethod
+    def _loss_weights(h) -> Dict[str, float]:
+        """Weight of every loss component (name -> h.w_*), shared by the loss sum and monitoring."""
+        return {
+            "global": h.w_global, "translated": h.w_translated,
+            "translated_consistency": h.w_translated_consistency,
+            "dense_cap": h.w_dense_cap, "dense_cap_cf": h.w_dense_cap_cf,
+            "dense": h.w_dense, "dense_counter": h.w_counter, "dense_threshold": h.w_threshold,
+            "kw_counter": h.w_counter, "kw_threshold": h.w_threshold,
+            "region": h.w_region, "uniform": h.w_uniform, "silhouette": h.w_silhouette,
+            "relational": h.w_relational,
+        }
 
     def calculate_losses(self, batch, img, patches, h, B, use_regions) -> Tuple:
         full_dim = img.shape[-1]
@@ -402,15 +424,7 @@ class CLIPLightningModule(pl.LightningModule):
                     out["relational"] = rel
             return out
 
-        weights = {
-            "global": h.w_global, "translated": h.w_translated,
-            "translated_consistency": h.w_translated_consistency,
-            "dense_cap": h.w_dense_cap, "dense_cap_cf": h.w_dense_cap_cf,
-            "dense": h.w_dense, "dense_counter": h.w_counter, "dense_threshold": h.w_threshold,
-            "kw_counter": h.w_counter, "kw_threshold": h.w_threshold,
-            "region": h.w_region, "uniform": h.w_uniform, "silhouette": h.w_silhouette,
-            "relational": h.w_relational,
-        }
+        weights = self._loss_weights(h)
 
         # final loss = plain sum when MRL is off; when it is on, the same weighted losses are
         # summed across every nested prefix (Matryoshka sum-of-losses). Per-dim losses are logged
@@ -426,7 +440,8 @@ class CLIPLightningModule(pl.LightningModule):
             total = total + self._zero_loss()
         return total, flat
 
-    def common_step(self, batch, batch_idx) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    def common_step(self, batch, batch_idx) -> Tuple[torch.Tensor, Dict[str, torch.Tensor],
+                                                     torch.Tensor, Optional[torch.Tensor]]:
         h = self.hparams
         images = batch["images"] if "images" in batch else batch["image_emb"]
         B = images.shape[0]
@@ -439,7 +454,8 @@ class CLIPLightningModule(pl.LightningModule):
             cls = self.model.encode_image(images)
         img = F.normalize(cls, dim=-1)
 
-        return self.calculate_losses(batch, img, patches, h, B, use_regions)
+        total, losses = self.calculate_losses(batch, img, patches, h, B, use_regions)
+        return total, losses, img, patches
     
 
     def _zero_loss(self) -> torch.Tensor:
@@ -462,7 +478,7 @@ class CLIPLightningModule(pl.LightningModule):
             )
 
     def _shared_step(self, batch, batch_idx, stage: str):
-        total, losses = self.common_step(batch, batch_idx)
+        total, losses, img, patches = self.common_step(batch, batch_idx)
         if torch.is_tensor(total) and not torch.isfinite(total):
             # a bad sample slipped through the data-side checks: skip the batch instead of
             # backpropagating NaN/Inf and permanently poisoning the weights. Keeping a
@@ -474,6 +490,10 @@ class CLIPLightningModule(pl.LightningModule):
         self.log(f"{stage}_loss", total, prog_bar=True, on_epoch=True, batch_size=bs)
         for name, value in losses.items():
             self.log(f"{stage}_loss_{name}", value.detach(), on_epoch=True, batch_size=bs)
+        if stage == "train" and self.hparams.monitor_every_n_steps > 0:
+            self._monitor_batches += 1
+            if self._monitor_batches % self.hparams.monitor_every_n_steps == 0:
+                self._log_monitoring(batch, total, losses, img, patches)
         return total
 
     def training_step(self, batch, batch_idx):
@@ -481,6 +501,259 @@ class CLIPLightningModule(pl.LightningModule):
 
     def validation_step(self, batch, batch_idx):
         return self._shared_step(batch, batch_idx, "val")
+
+    # ------------------------------------------------------------------ monitoring
+
+    def _log_monitoring(self, batch, total, losses, img, patches) -> None:
+        """Periodic deep diagnostics (rank 0 only; cadence = `monitor_every_n_steps`).
+
+        Logged to the attached logger (W&B):
+          loss/{name}, loss_w/{name}, loss_frac/{name}  unweighted objective value, weighted
+                                                         contribution to the total, and its share
+          grad_norm/{name}, grad_norm/total             ||grad(w*L)|| per objective - a loss
+                                                         weighted 0.2 can dominate one weighted
+                                                         1.0 if its gradient is larger
+          grad_cos/{a}__{b} + heatmap                   cosine between objective gradient
+                                                         vectors: > 0 they cooperate, < 0 they fight
+          dist/{img,txt}_pairwise_cos (+histogram)      embedding concentration
+          spatial/patch_variance, patch_pairwise_cos    spatial (patch) representation collapse
+          recall/global_{i2t,t2i}@K                     in-batch semantic retrieval
+          recall/dense_{t2i,i2t}@K                      in-batch patch (region) retrieval
+          localization/miou                             top-|GT| patches ranked by patch-text
+                                                         similarity vs. the ground-truth mask
+        """
+        if self.trainer is not None and not self.trainer.is_global_zero:
+            return
+        h = self.hparams
+        dev = total.device
+        logs: Dict[str, float] = {}
+        try:
+            # ---- 1) per-objective loss values / weighted contributions / share of total ----
+            weights = self._loss_weights(h)
+            obj_val: Dict[str, torch.Tensor] = {}    # detached, for logging
+            obj_graph: Dict[str, torch.Tensor] = {}  # graph nodes, for gradients
+            for key, value in losses.items():
+                m = re.match(r"^(.+)_d\d+$", key)    # strip the Matryoshka `_d<dim>` suffix
+                name = m.group(1) if m else key
+                obj_val[name] = obj_val.get(name, 0) + value.detach()
+                obj_graph[name] = obj_graph.get(name, 0) + value
+            total_val = float(total.detach())
+            for name, v in obj_val.items():
+                w = float(weights.get(name, 0.0))
+                logs[f"loss/{name}"] = float(v)
+                logs[f"loss_w/{name}"] = w * float(v)
+                if total_val > 0:
+                    logs[f"loss_frac/{name}"] = w * float(v) / total_val
+
+            # ---- 2) per-objective gradient norms + pairwise gradient cosines ---------------
+            # Note: torch.autograd.grad with several outputs SUMS their gradients (it returns
+            # one flat tuple per parameter), so each objective needs its own pass. The
+            # pairwise cosines are then free: they are computed from these same vectors.
+            allowed = set(h.monitor_grad_objectives) if h.monitor_grad_objectives else None
+            names = [n for n in obj_val if allowed is None or n in allowed]
+            params = [p for p in self.model.parameters() if p.requires_grad]
+
+            def grad_vec(out: torch.Tensor) -> torch.Tensor:
+                # one backward pass for this objective; retain_graph=True so Lightning's own
+                # backward on `total` still runs afterwards and frees the graph
+                gs = torch.autograd.grad(out, params, retain_graph=True, allow_unused=True)
+                return torch.cat([
+                    g.reshape(-1).float() if g is not None
+                    else torch.zeros(p.numel(), device=dev)
+                    for g, p in zip(gs, params)
+                ])
+
+            if names and params:
+                vecs = {n: grad_vec(weights[n] * obj_graph[n]) for n in names}
+                for n, v in vecs.items():
+                    logs[f"grad_norm/{n}"] = float(v.pow(2).sum().sqrt())
+                # ∇total = Σ ∇objective (linearity) - one extra backward only when a subset
+                # of the objectives was requested
+                if set(names) >= set(obj_val):
+                    vec_total = torch.stack(list(vecs.values())).sum(0)
+                else:
+                    vec_total = grad_vec(total)
+                logs["grad_norm/total"] = float(vec_total.pow(2).sum().sqrt())
+                if len(vecs) > 1:
+                    unit = torch.stack([v / v.norm().clamp_min(1e-12) for v in vecs.values()])
+                    C = unit @ unit.t()
+                    for i in range(len(names)):
+                        for j in range(i + 1, len(names)):
+                            logs[f"grad_cos/{names[i]}__{names[j]}"] = float(C[i, j])
+                    self._log_cosine_heatmap(C, names, "grad_cos/objectives_heatmap")
+
+            # ---- 3) measurement-only metrics (no graph needed) -----------------------------
+            with torch.no_grad():
+                B = img.shape[0]
+
+                def pairwise_stats(x: torch.Tensor, prefix: str) -> None:
+                    n = x.shape[0]
+                    if n < 2:
+                        return
+                    s = x @ x.t()
+                    vals = s[~torch.eye(n, dtype=torch.bool, device=dev)]
+                    logs[f"{prefix}_mean"] = float(vals.mean())
+                    logs[f"{prefix}_std"] = float(vals.std())
+                    logs[f"{prefix}_max"] = float(vals.max())
+                    self._histogram(f"{prefix}_hist", vals)
+
+                pairwise_stats(img, "dist/img_pairwise_cos")
+                txt = self._primary_text(batch)
+                if txt is not None:
+                    pairwise_stats(txt, "dist/txt_pairwise_cos")
+
+                # spatial collapse of the patch representations
+                if patches is None:
+                    images = batch["images"] if "images" in batch else batch.get("image_emb")
+                    if images is not None:
+                        try:
+                            _, patches = self.model.encode_image(images, return_patches=True)
+                        except Exception:
+                            patches = None
+                if patches is not None:
+                    p = F.normalize(patches, dim=-1)
+                    P = p.shape[1]
+                    mean_p = p.mean(1)
+                    var = ((p - mean_p.unsqueeze(1)) ** 2).mean(dim=(1, 2))
+                    logs["spatial/patch_variance_mean"] = float(var.mean())
+                    logs["spatial/patch_variance_max"] = float(var.max())
+                    s = p @ p.transpose(1, 2)
+                    pw = (s.sum(dim=(1, 2)) - P) / (P * (P - 1))
+                    logs["spatial/patch_pairwise_cos_mean"] = float(pw.mean())
+                    logs["spatial/patch_pairwise_cos_max"] = float(pw.max())
+
+                ks = [int(k) for k in (h.monitor_recall_ks or (1, 10, 50))]
+                if txt is not None and txt.shape[0] == B:
+                    # global (semantic) retrieval: each image vs. its own caption in the batch
+                    s = img @ txt.t()
+                    ar = torch.arange(B, device=dev)
+                    r_i2t = (s > s[ar, ar].unsqueeze(1)).sum(1) + 1
+                    r_t2i = (s > s[ar, ar].unsqueeze(0)).sum(1) + 1
+                    for k in ks:
+                        logs[f"recall/global_i2t@{k}"] = float((r_i2t <= k).float().mean())
+                        logs[f"recall/global_t2i@{k}"] = float((r_t2i <= k).float().mean())
+                    logs["recall/global_i2t_rank_mean"] = float(r_i2t.float().mean())
+                    logs["recall/global_t2i_rank_mean"] = float(r_t2i.float().mean())
+
+                # dense (patch / region) retrieval: each valid region slot vs. every other slot
+                if h.use_masks and "region_cov" in batch and patches is not None:
+                    r_emb, visible = self._region_embeddings(patches, batch["region_cov"])
+                    idx = batch["region_txt"].to(dev)
+                    valid = visible & (idx >= 0)
+                    if bool(valid.any()):
+                        r_txt = self.text_group(batch, "region_emb", "region_tokens")
+                        R = r_emb[valid]                    # (N, D) positive patch per slot
+                        T = r_txt[idx[valid]]               # (N, D) its keyword text
+                        N = R.shape[0]
+                        s = R @ T.t()
+                        ar = torch.arange(N, device=dev)
+                        r_t2i = (s > s[ar, ar].unsqueeze(1)).sum(1) + 1   # text -> patch
+                        r_i2t = (s > s[ar, ar].unsqueeze(0)).sum(1) + 1   # patch -> text
+                        for k in ks:
+                            logs[f"recall/dense_t2i@{k}"] = float((r_t2i <= k).float().mean())
+                            logs[f"recall/dense_i2t@{k}"] = float((r_i2t <= k).float().mean())
+                        logs["localization/n_regions"] = float(N)
+
+                        # mIoU: rank this image's patches by patch-text similarity and compare
+                        # the top-|GT| set against the ground-truth mask of the region
+                        gt = (batch["region_cov"].to(dev).flatten(2) > 0)
+                        counts = gt.sum(-1)
+                        slots = r_txt[idx.clamp_min(0)]     # (B, K, D), invalid slots masked out
+                        sims = torch.einsum("bkd,bpd->bkp", slots,
+                                            F.normalize(patches, dim=-1))
+                        t_max = int(counts[valid].max())
+                        if t_max > 0:
+                            order = torch.argsort(sims, dim=-1, descending=True)
+                            top_idx = order[..., :t_max]
+                            valid_top = (torch.arange(t_max, device=dev).view(1, 1, -1)
+                                         < counts.unsqueeze(-1)).expand_as(top_idx)
+                            in_top = torch.zeros_like(gt)
+                            in_top.scatter_(2, top_idx, valid_top)
+                            inter = (in_top & gt).sum(-1)
+                            union = (in_top | gt).sum(-1)
+                            ok = valid & (counts > 0)
+                            logs["localization/miou"] = float(
+                                (inter / union.clamp_min(1))[ok].mean())
+        except Exception as exc:
+            import traceback
+            warnings.warn(f"monitoring step failed (training continues): {exc!r}\n"
+                          f"{traceback.format_exc(limit=8)}")
+            return
+        if logs and self.trainer is not None:
+            self.log_dict(logs, on_step=True, on_epoch=False)
+
+    def _primary_text(self, batch) -> Optional[torch.Tensor]:
+        """Main per-image text embedding (summary, else full caption) for distribution/retrieval."""
+        if "global_emb" in batch or "global_tokens" in batch:
+            return self.text_group(batch, "global_emb", "global_tokens")
+        if "cap_emb" in batch or "cap_tokens" in batch:
+            return self.text_group(batch, "cap_emb", "cap_tokens")
+        if "translated_emb" in batch:
+            return F.normalize(self.model.encode_text_emb(batch["translated_emb"]), dim=-1)
+        return None
+
+    def _histogram(self, key: str, values: torch.Tensor) -> None:
+        try:
+            import wandb
+        except ImportError:
+            return
+        self._log_to_experiment({key: wandb.Histogram(values.detach().float().cpu().numpy())})
+
+    def _log_to_experiment(self, payload: Dict[str, object]) -> None:
+        """Send rich objects (histograms / images) to the active experiment (the W&B run)."""
+        logger = self.trainer.logger if self.trainer is not None else None
+        exp = getattr(logger, "experiment", None)
+        if exp is not None and hasattr(exp, "log"):
+            try:
+                exp.log(payload)
+                return
+            except Exception as exc:
+                warnings.warn(f"could not log rich metric via the logger experiment: {exc}")
+        try:
+            import wandb
+            if wandb.run is not None:
+                wandb.run.log(payload)
+        except ImportError:
+            pass
+
+    def _log_cosine_heatmap(self, C: torch.Tensor, names: List[str], key: str) -> None:
+        """Render the pairwise gradient-cosine matrix as an image (red cooperate / blue fight)."""
+        try:
+            import wandb
+            from PIL import Image, ImageDraw
+        except ImportError:
+            return
+
+        def color(v: float):
+            v = max(-1.0, min(1.0, float(v)))
+            if v >= 0:
+                g = int(255 * (1 - v))
+                return (255, g, g)
+            b = int(255 * (1 + v))
+            return (b, b, 255)
+
+        n = len(names)
+        cell, label_w, top = 34, 110, 22
+        w = label_w + n * cell + 56
+        hgt = top + n * cell
+        img = Image.new("RGB", (w, hgt), "white")
+        d = ImageDraw.Draw(img)
+        for j, lj in enumerate(names):
+            d.text((label_w + j * cell + 2, 4), lj[:9], fill="black")
+        for i, li in enumerate(names):
+            d.text((4, top + i * cell + cell // 2 - 5), li[: label_w // 7], fill="black")
+            for j in range(n):
+                x0, y0 = label_w + j * cell, top + i * cell
+                d.rectangle([x0, y0, x0 + cell - 1, y0 + cell - 1],
+                            fill=color(C[i, j]), outline=(190, 190, 190))
+        bar_x, bar_h, step = w - 46, n * cell, max(1, n * cell // 24)
+        for s in range(0, bar_h, step):
+            d.rectangle([bar_x, top + s, bar_x + 10, top + s + step - 1],
+                        fill=color(1 - 2 * s / max(1, bar_h - 1)))
+        d.text((bar_x - 4, 4), "+1", fill="black")
+        d.text((bar_x - 4, top + bar_h - 8), "-1", fill="black")
+        self._log_to_experiment(
+            {key: wandb.Image(img, caption="pairwise gradient cosine between loss objectives")})
 
     def configure_optimizers(self):
         exclude = (

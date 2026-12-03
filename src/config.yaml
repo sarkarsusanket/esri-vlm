@@ -26,12 +26,14 @@ model:
                                         # regions use keyword_eos/ (summed individual keyword states)
   # ---- projected embedding space
   embed_dim: 256
-  projection_type: mlp  # linear_probe | mlp | transformer
+  projection_type: transformer_image  # linear_probe | mlp | transformer | transformer_image
                                  # mlp: LayerNorm -> W_in -> residual W2 GELU(W1 h) -> LayerNorm
                                  # transformer: LayerNorm -> W_in -> TransformerEncoder -> LayerNorm
+                                 # transformer_image: 2-layer TransformerEncoder head on the image
+                                 #   encoder only; the text tower stays frozen (linear-probe head)
                                  # image and text heads have independent weights
   projection_dropout: 0.0        # mlp / transformer
-  projection_num_layers: 1       # transformer only
+  projection_num_layers: 2       # transformer only
   projection_num_heads: 8        # transformer only; must divide embed_dim
   projection_ff_dim: 1024        # transformer only; <=0 -> 4 * embed_dim
   image_resolution: 224        # also forwarded to the datamodule
@@ -82,8 +84,17 @@ model:
   text_cache_size: 50000       # LRU cache of frozen Qwen pooled states for repeated on-the-fly
                                # text; unused when precomputed_text=true; 0 disables
 
+  # ---- periodic deep monitoring (rank 0; losses/grads/distributions/recall/mIoU -> W&B)
+  monitor_every_n_steps: 100   # 0 disables; every N training batches: per-objective loss values,
+                               # weighted contributions, per-objective gradient norms + pairwise
+                               # gradient cosines (heatmap), embedding-concentration histograms,
+                               # patch-collapse stats, global + dense recall@K, region mIoU
+  monitor_recall_ks: [1, 10, 50]
+  monitor_grad_objectives: null # null = every active objective; or narrow to the majors,
+                                # e.g. [global, dense, dense_counter, region, uniform, silhouette]
+
 data:
-  data_dir: "/data/susanket/vlm/images3"   # image-xx.parquet, image-xx/<stem>.npy (DINOv2 embs),
+  data_dir: "/data/susanket/vlm/datav2"   # image-xx.parquet, image-xx/<stem>.npy (DINOv2 embs),
                                           # caption-xx.parquet, masks/, keyword_eos/
   image_col: "image_bytes"   # only read when precomputed_image is false
   batch_size: 1024

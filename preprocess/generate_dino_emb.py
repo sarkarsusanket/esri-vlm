@@ -13,8 +13,8 @@ Requires torchvision >= 0.19 for batched GPU JPEG decode (falls back automatical
 from __future__ import annotations
 
 import os
-if "CUDA_VISIBLE_DEVICES" not in os.environ:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "1"
+# if "CUDA_VISIBLE_DEVICES" not in os.environ:
+#     os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
 import argparse
 import io

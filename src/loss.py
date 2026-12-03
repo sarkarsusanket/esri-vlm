@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "0,1,2,3")
 
 from typing import List, Optional
 
@@ -48,8 +48,6 @@ class CLIPContrastiveLoss(nn.Module):
         ) / 2
 
         return {"contrastive_loss": total_loss} if output_dict else total_loss
-
-
 
 class SigLIPLoss(nn.Module):
     def __init__(

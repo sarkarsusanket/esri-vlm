@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import os
 if "CUDA_VISIBLE_DEVICES" not in os.environ:
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0,3"
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3"
 
 import argparse
 import logging
@@ -252,7 +252,7 @@ def parse_args(argv=None):
     ap.add_argument("--chunk_rows", type=int, default=2048, help="Parquet rows embedded per step.")
     ap.add_argument("--save_threads", type=int, default=4)
     ap.add_argument("--max_pending_saves", type=int, default=256)
-    ap.add_argument("--gpus", default="0,1", help="Comma list of GPU ids; files are sharded across them.")
+    ap.add_argument("--gpus", default="0,1,2,3", help="Comma list of GPU ids; files are sharded across them.")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--limit_rows", type=int, default=0, help="Only first N rows per file (quick test).")
     a = ap.parse_args(argv)
