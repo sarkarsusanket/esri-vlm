@@ -275,116 +275,116 @@ class TextTransformer(nn.Module):
         return x
 
 
-class OpenAICLIP(nn.Module):
-    def __init__(
-        self,
-        embed_dim: int = 512,
-        # vision
-        image_resolution: int = 224,
-        vision_layers: Union[Tuple[int, int, int, int], int] = (3, 4, 6, 3),
-        vision_width: int = 64,
-        vision_patch_size: int = 32,
-        in_channels: int = 3,
-        # text
-        vocab_size: int = 49408,
-        context_length: int = 256,
-        transformer_width: int = 512,
-        transformer_heads: int = 8,
-        transformer_layers: int = 12,
-        # logit scale / bias (SigLIP uses scale=log(10) and a learnable bias=-10)
-        logit_scale_init: float = float(np.log(1 / 0.07)),
-        use_logit_bias: bool = False,
-        logit_bias_init: float = -10.0,
-    ):
-        super().__init__()
+# class OpenAICLIP(nn.Module):
+#     def __init__(
+#         self,
+#         embed_dim: int = 512,
+#         # vision
+#         image_resolution: int = 224,
+#         vision_layers: Union[Tuple[int, int, int, int], int] = (3, 4, 6, 3),
+#         vision_width: int = 64,
+#         vision_patch_size: int = 32,
+#         in_channels: int = 3,
+#         # text
+#         vocab_size: int = 49408,
+#         context_length: int = 256,
+#         transformer_width: int = 512,
+#         transformer_heads: int = 8,
+#         transformer_layers: int = 12,
+#         # logit scale / bias (SigLIP uses scale=log(10) and a learnable bias=-10)
+#         logit_scale_init: float = float(np.log(1 / 0.07)),
+#         use_logit_bias: bool = False,
+#         logit_bias_init: float = -10.0,
+#     ):
+#         super().__init__()
 
-        if isinstance(vision_layers, (tuple, list)):
-            vision_heads = vision_width * 32 // 64
-            self.visual = ModifiedResNet(
-                layers=vision_layers,
-                output_dim=embed_dim,
-                heads=vision_heads,
-                input_resolution=image_resolution,
-                width=vision_width,
-                in_channels=in_channels,
-            )
-        else:
-            vision_heads = vision_width // 64
-            self.visual = VisionTransformer(
-                input_resolution=image_resolution,
-                patch_size=vision_patch_size,
-                width=vision_width,
-                layers=vision_layers,
-                heads=vision_heads,
-                output_dim=embed_dim,
-                in_channels=in_channels,
-            )
+#         if isinstance(vision_layers, (tuple, list)):
+#             vision_heads = vision_width * 32 // 64
+#             self.visual = ModifiedResNet(
+#                 layers=vision_layers,
+#                 output_dim=embed_dim,
+#                 heads=vision_heads,
+#                 input_resolution=image_resolution,
+#                 width=vision_width,
+#                 in_channels=in_channels,
+#             )
+#         else:
+#             vision_heads = vision_width // 64
+#             self.visual = VisionTransformer(
+#                 input_resolution=image_resolution,
+#                 patch_size=vision_patch_size,
+#                 width=vision_width,
+#                 layers=vision_layers,
+#                 heads=vision_heads,
+#                 output_dim=embed_dim,
+#                 in_channels=in_channels,
+#             )
 
-        self.transformer = TextTransformer(
-            vocab_size=vocab_size,
-            embed_dim=embed_dim,
-            context_length=context_length,
-            transformer_width=transformer_width,
-            transformer_heads=transformer_heads,
-            transformer_layers=transformer_layers,
-        )
+#         self.transformer = TextTransformer(
+#             vocab_size=vocab_size,
+#             embed_dim=embed_dim,
+#             context_length=context_length,
+#             transformer_width=transformer_width,
+#             transformer_heads=transformer_heads,
+#             transformer_layers=transformer_layers,
+#         )
 
-        self.logit_scale = nn.Parameter(torch.ones([]) * logit_scale_init)
-        if use_logit_bias:
-            self.logit_bias = nn.Parameter(torch.ones([]) * logit_bias_init)
-        else:
-            self.register_parameter("logit_bias", None)
+#         self.logit_scale = nn.Parameter(torch.ones([]) * logit_scale_init)
+#         if use_logit_bias:
+#             self.logit_bias = nn.Parameter(torch.ones([]) * logit_bias_init)
+#         else:
+#             self.register_parameter("logit_bias", None)
 
-        self.initialize_parameters()
+#         self.initialize_parameters()
 
-    def initialize_parameters(self):
-        if isinstance(self.visual, ModifiedResNet):
-            if self.visual.attnpool is not None:
-                std = self.visual.attnpool.c_proj.in_features ** -0.5
-                nn.init.normal_(self.visual.attnpool.q_proj.weight, std=std)
-                nn.init.normal_(self.visual.attnpool.k_proj.weight, std=std)
-                nn.init.normal_(self.visual.attnpool.v_proj.weight, std=std)
-                nn.init.normal_(self.visual.attnpool.c_proj.weight, std=std)
+#     def initialize_parameters(self):
+#         if isinstance(self.visual, ModifiedResNet):
+#             if self.visual.attnpool is not None:
+#                 std = self.visual.attnpool.c_proj.in_features ** -0.5
+#                 nn.init.normal_(self.visual.attnpool.q_proj.weight, std=std)
+#                 nn.init.normal_(self.visual.attnpool.k_proj.weight, std=std)
+#                 nn.init.normal_(self.visual.attnpool.v_proj.weight, std=std)
+#                 nn.init.normal_(self.visual.attnpool.c_proj.weight, std=std)
 
-            for resnet_block in [self.visual.layer1, self.visual.layer2, self.visual.layer3, self.visual.layer4]:
-                for name, param in resnet_block.named_parameters():
-                    if name.endswith("bn3.weight"):
-                        nn.init.zeros_(param)
+#             for resnet_block in [self.visual.layer1, self.visual.layer2, self.visual.layer3, self.visual.layer4]:
+#                 for name, param in resnet_block.named_parameters():
+#                     if name.endswith("bn3.weight"):
+#                         nn.init.zeros_(param)
 
-    @property
-    def dtype(self):
-        if isinstance(self.visual, VisionTransformer):
-            return self.visual.conv1.weight.dtype
-        else:
-            return self.visual.conv1.weight.dtype
+#     @property
+#     def dtype(self):
+#         if isinstance(self.visual, VisionTransformer):
+#             return self.visual.conv1.weight.dtype
+#         else:
+#             return self.visual.conv1.weight.dtype
 
-    def encode_image(self, image, return_patches: bool = False):
-        if return_patches:
-            assert isinstance(self.visual, VisionTransformer), "patch tokens require the ViT image encoder"
-            return self.visual(image.type(self.dtype), return_patches=True)
-        return self.visual(image.type(self.dtype))
+#     def encode_image(self, image, return_patches: bool = False):
+#         if return_patches:
+#             assert isinstance(self.visual, VisionTransformer), "patch tokens require the ViT image encoder"
+#             return self.visual(image.type(self.dtype), return_patches=True)
+#         return self.visual(image.type(self.dtype))
 
-    def encode_text(self, text):
-        return self.transformer(text)
+#     def encode_text(self, text):
+#         return self.transformer(text)
 
-    def forward(self, image, text):
-        image_features = self.encode_image(image)
-        text_features = self.encode_text(text)
+#     def forward(self, image, text):
+#         image_features = self.encode_image(image)
+#         text_features = self.encode_text(text)
 
-        image_features = image_features / image_features.norm(dim=1, keepdim=True)
-        text_features = text_features / text_features.norm(dim=1, keepdim=True)
+#         image_features = image_features / image_features.norm(dim=1, keepdim=True)
+#         text_features = text_features / text_features.norm(dim=1, keepdim=True)
 
-        logits_per_image = self.logits(image_features, text_features)
-        logits_per_text = logits_per_image.t()
+#         logits_per_image = self.logits(image_features, text_features)
+#         logits_per_text = logits_per_image.t()
 
-        return logits_per_image, logits_per_text
+#         return logits_per_image, logits_per_text
 
-    def logits(self, image_features, text_features):
-        """exp(scale) * <img, txt> (+ bias) for already L2-normalised features, shape (N_img, N_txt)."""
-        logits = self.logit_scale.exp() * image_features @ text_features.t()
-        if self.logit_bias is not None:
-            logits = logits + self.logit_bias
-        return logits
+#     def logits(self, image_features, text_features):
+#         """exp(scale) * <img, txt> (+ bias) for already L2-normalised features, shape (N_img, N_txt)."""
+#         logits = self.logit_scale.exp() * image_features @ text_features.t()
+#         if self.logit_bias is not None:
+#             logits = logits + self.logit_bias
+#         return logits
 
 
 def convert_weights(model: nn.Module):

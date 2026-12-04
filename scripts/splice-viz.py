@@ -2,7 +2,11 @@
 Visualize SpLiCE decompositions like Fig. 2 of the paper: image on the left, non-zero concepts
 with their weights as horizontal bars on the right.
 
+<<<<<<< Updated upstream
     python /home/susanket/esri-vlm/scripts/splice-viz.py --parquet /data/susanket/vlm/images3/image-00.parquet --out_dir /data/susanket/vlm/splice/ --save /data/susanket/vlm/splice/grid3.png                  # first 6 images
+=======
+    python scripts/splice-viz.py --parquet E:\Data\vlm\data\images\image-01.parquet --out_dir splice_out                  # first 6 images
+>>>>>>> Stashed changes
     python viz_splice.py --parquet image.parquet --idx 3 17 42 --topk 12               # specific rows
     python viz_splice.py --parquet image.parquet --random 8 --save grid.png            # random sample
     python viz_splice.py --parquet image.parquet --idx 5 --show                        # interactive window

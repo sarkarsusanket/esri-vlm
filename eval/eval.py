@@ -2,7 +2,7 @@
 Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption Datasets with MRL Support)
 
 Usage:
-    python eval/eval.py --ckpt_path /home/susanket/esri-vlm/esri-vlm/ddvi5ics/checkpoints/epoch=51-step=307164.ckpt --output /home/susanket/esri-vlm/esri-vlm/ddvi5ics/eval.html --mrl_dims 64 128 256
+    python eval/eval.py --ckpt_path E:\Weights\vlm\training_checkpoints\esri-vlm\lax2unwh\checkpoints\epoch=291-step=1724844.ckpt --output "E:\Weights\vlm\training_checkpoints\esri-vlm\lax2unwh\eval-291.html --mrl_dims 64 128 256
 """
 import os
 os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
@@ -26,8 +26,8 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from transformers import AutoTokenizer
 
-sys.path.append(rf"/home/susanket/esri-vlm/src")
-sys.path.append(rf"/home/susanket/esri-vlm")
+sys.path.append(rf"D:\Code\esri-vlm\src")
+sys.path.append(rf"D:\Code\esri-vlm")
 from model import CLIP, build_model
 from main import CLIPLightningModule
 from sft.loader import load_pretrained_clip
@@ -35,7 +35,7 @@ from sft.loader import load_pretrained_clip
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
-BENCHMARK_ROOT = rf"/data/susanket/vlm/eval"
+BENCHMARK_ROOT = rf"E:\Data\vlm\eval"
 
 
 
