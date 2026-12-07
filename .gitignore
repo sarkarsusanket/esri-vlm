@@ -8,3 +8,7 @@ lightning_logs/
 *.ckpt
 *.csv
 wandb/
+esri-vlm/
+viz/
+vocab_out/
+*.pid

@@ -57,6 +57,7 @@ model:
   projection_num_layers: 2
   projection_num_heads: 8
   projection_ff_dim: 1024
+  split_projection_heads: false
   image_resolution: 224
   vision_patch_size: 14
   context_length: 256
@@ -79,6 +80,8 @@ model:
   w_dense_cap: 1.0
   w_dense_cap_cf: 1.0
   w_region: 1.0
+  w_region_t2i: 0.0
+  w_dense_t2i: 0.0
   w_counter: 1.0
   counter_margin: 0.5
   counter_tau: 0.1
@@ -93,6 +96,12 @@ model:
   region_min_coverage: 0.1
   tokenizer_name: Qwen/Qwen3-Embedding-0.6B
   text_cache_size: 50000
+  monitor_every_n_steps: 100
+  monitor_recall_ks:
+  - 1
+  - 10
+  - 50
+  monitor_grad_objectives: null
 data:
   data_dir: /data/susanket/vlm/datav2
   image_col: image_bytes
@@ -109,7 +118,7 @@ data:
   keyword_negs: 2
   keyword_hard_negs: 1
   keyword_hard_neg_swap: 1
-  mask_subdir: masks
+  mask_subdir: osm
   max_regions_per_image: 8
   region_template: '{}'
   keyword_emb_dir: keyword_eos
@@ -119,8 +128,9 @@ data:
   hflip_prob: 0.0
   row_group_cache: 4
 watchmodel: false
-ckpt_path: null
+ckpt_path: /home/susanket/esri-vlm/src/esri-vlm/siyu9apz/checkpoints/epoch=25-step=45786.ckpt
 init_ckpt_path: null
+stop_epoch: null
 use_wandb: true
 wandb_project: esri-vlm
 wandb_entity: null

@@ -134,6 +134,93 @@ def test_clip_transformer_image_is_asymmetric():
     assert clip.encode_text_emb(torch.randn(2, 32)).shape == (2, 16)
 
 
+def _split_tower_kwargs():
+    return dict(
+        model_name="dinov2_vits14",
+        embed_dim=16,
+        freeze=True,
+        precomputed=True,
+        projection_type="transformer",
+        projection_dropout=0.0,
+        projection_num_layers=2,
+        projection_num_heads=4,
+        projection_ff_dim=32,
+    )
+
+
+def test_split_projection_identity_at_init():
+    """At init the split model must be *exactly* the shared one (fair comparison)."""
+    torch.manual_seed(0)
+    tower = DINOv2ImageTower(split_projection=True, **_split_tower_kwargs())
+    assert tower.split_projection
+    assert tower.proj_global.bias is None and tower.proj_dense.bias is None
+    assert torch.equal(tower.proj_global.weight, torch.eye(16))
+    assert torch.equal(tower.proj_dense.weight, torch.eye(16))
+
+    features = torch.randn(2, 5, 384)  # [CLS + 4 patches]
+    with torch.no_grad():
+        cls, patches = tower(features, return_patches=True)
+        cls2, cls_dense, patches2 = tower(features, return_patches=True, return_dense_cls=True)
+        shared_cls = tower.proj(features[:, 0])
+        shared_patches = tower.proj(features[:, 1:])
+    assert torch.allclose(cls, shared_cls, atol=1e-6)
+    assert torch.allclose(cls_dense, shared_cls, atol=1e-6)  # identity at init
+    assert torch.allclose(patches, shared_patches, atol=1e-6)
+    assert torch.equal(cls, cls2) and torch.equal(patches, patches2)
+
+
+def test_split_projection_routes_gradients():
+    """CLS losses must train only the global head, patch losses only the dense head,
+    and the shared body trains from both."""
+    torch.manual_seed(0)
+    tower = DINOv2ImageTower(split_projection=True, **_split_tower_kwargs())
+    features = torch.randn(2, 5, 384)
+
+    tower.zero_grad()
+    tower(features).sum().backward()
+    assert tower.proj_global.weight.grad is not None and tower.proj_global.weight.grad.abs().sum() > 0
+    assert tower.proj_dense.weight.grad is None
+
+    tower.zero_grad()
+    _, patches = tower(features, return_patches=True)
+    patches.sum().backward()
+    assert tower.proj_dense.weight.grad is not None and tower.proj_dense.weight.grad.abs().sum() > 0
+    assert tower.proj_global.weight.grad is None
+
+    # the shared body receives gradient from both routes
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in tower.proj.parameters())
+
+
+def test_split_projection_rejects_dense_cls_when_unsplit():
+    tower = DINOv2ImageTower(split_projection=False, **_split_tower_kwargs())
+    features = torch.randn(2, 5, 384)
+    try:
+        tower(features, return_dense_cls=True)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError for return_dense_cls without split heads")
+
+
+def test_split_projection_loads_shared_checkpoint():
+    """A trained shared checkpoint must load into the split model (strict=False) and, at
+    init of the new heads, produce identical outputs."""
+    torch.manual_seed(0)
+    shared = DINOv2ImageTower(split_projection=False, **_split_tower_kwargs())
+    torch.manual_seed(1)
+    split = DINOv2ImageTower(split_projection=True, **_split_tower_kwargs())
+
+    missing, unexpected = split.load_state_dict(shared.state_dict(), strict=False)
+    assert set(missing) == {"proj_global.weight", "proj_dense.weight"}, missing
+    assert unexpected == []
+
+    features = torch.randn(2, 5, 384)
+    with torch.no_grad():
+        s_cls, s_patches = shared(features, return_patches=True)
+        x_cls, x_patches = split(features, return_patches=True)
+    assert torch.allclose(s_cls, x_cls, atol=1e-6)
+    assert torch.allclose(s_patches, x_patches, atol=1e-6)
+
+
 def test_transformer_projection_chunking_is_exact():
     from model import TransformerProjection
 
@@ -172,6 +259,10 @@ def run_all():
                test_transformer_heads_must_divide_embed_dim,
                test_resolve_projection_type_maps_asymmetric_and_passes_through,
                test_clip_transformer_image_is_asymmetric,
+               test_split_projection_identity_at_init,
+               test_split_projection_routes_gradients,
+               test_split_projection_rejects_dense_cls_when_unsplit,
+               test_split_projection_loads_shared_checkpoint,
                test_transformer_projection_chunking_is_exact,
                test_transformer_projection_handles_patch_scale_batch):
         fn()

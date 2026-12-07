@@ -1,8 +1,23 @@
 """
-Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption Datasets with MRL Support)
+Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption + Segmentation Datasets with MRL Support)
+
+Evaluation categories (all under BENCHMARK_ROOT=/data/susanket/vlm/eval):
+  1. image-class/   class subfolders           -> Acc@1/5, T2I/I2T retrieval
+  2. image-cap/     *.parquet (image+caption)  -> 1:1 T2I/I2T retrieval
+  3. image-seg/     *.parquet (image+mask+caption)
+                    -> patch-level segmentation via patch-token similarity:
+                       threshold sweep (top-k% patches, per-image midpoint) scored with
+                       IoU -> mIoU / mIoU@threshold / F1, plus hallucination metrics for
+                       negative queries.
+
+The segmentation datasets are prepared by `eval/prepare_seg_data.py` from
+  - earth-insights/OVEarth-Bench            (open-vocabulary + referring + reasoning, incl. negatives)
+  - ibm-esa-geospatial/TerraMesh-Masks val  (binary masks + class captions)
 
 Usage:
-    python eval/eval.py --ckpt_path /home/susanket/esri-vlm/esri-vlm/ddvi5ics/checkpoints/epoch=51-step=307164.ckpt --output /home/susanket/esri-vlm/esri-vlm/ddvi5ics/eval.html --mrl_dims 64 128 256
+    python eval/eval.py --ckpt_path <ckpt> --output <eval.html> --mrl_dims 64 128 256
+    python eval/eval.py --ckpt_path <ckpt> --skip_class --skip_cap          # segmentation only
+    python eval/eval.py --ckpt_path <ckpt> --seg_percentiles 2 5 10 20 40   # threshold sweep
 """
 import os
 os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
@@ -157,6 +172,61 @@ class ParquetCaptionDataset(Dataset):
         return image, caption
 
 
+class ParquetSegDataset(Dataset):
+    """Loads (image, mask, caption) rows from a segmentation Parquet (see prepare_seg_data.py).
+
+    The ground-truth mask is transformed with exactly the same geometry as the image
+    (Resize(image_size) + CenterCrop(image_size)) so that patch cells line up with the
+    mask pixels at evaluation time.
+    """
+
+    def __init__(self, parquet_path: str, image_size: int = 224):
+        self.df = pd.read_parquet(parquet_path)
+        self.image_size = image_size
+
+        self.transform = transforms.Compose([
+            transforms.Resize(image_size, interpolation=transforms.InterpolationMode.BICUBIC),
+            transforms.CenterCrop(image_size),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ])
+
+    def __len__(self):
+        return len(self.df)
+
+    def _transform_mask(self, mask: np.ndarray) -> np.ndarray:
+        """Applies the image transform geometry (Resize + CenterCrop) to a (H, W) binary mask."""
+        S = self.image_size
+        h, w = mask.shape
+        # torchvision Resize(int size): short edge -> exactly `size`, long edge rounded
+        if h > w:
+            new_w, new_h = int(round(w * S / h)), S
+        else:
+            new_h, new_w = int(round(h * S / w)), S
+        mimg = Image.fromarray((mask > 0).astype(np.uint8) * 255)
+        mimg = mimg.resize((new_w, new_h), Image.NEAREST)
+        # torchvision CenterCrop
+        left = (new_w - S) // 2
+        top = (new_h - S) // 2
+        mimg = mimg.crop((left, top, left + S, top + S))
+        return np.asarray(mimg, dtype=np.float32) > 127
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        try:
+            image = Image.open(io.BytesIO(row["image"])).convert("RGB")
+        except Exception:
+            image = Image.new("RGB", (self.image_size, self.image_size))
+        mask = np.asarray(Image.open(io.BytesIO(row["mask"])))
+
+        return (
+            self.transform(image),
+            self._transform_mask(mask),
+            str(row["caption"]),
+            bool(row["negative"]) if "negative" in row.index else False,
+        )
+
+
 # ==========================================
 # Feature Extraction Helpers
 # ==========================================
@@ -221,6 +291,51 @@ def encode_prompts(model: CLIP, tokenizer, prompts: List[str], device: torch.dev
             all_embeddings.append(embeddings.cpu().numpy())
 
     return np.concatenate(all_embeddings, axis=0)
+
+
+def encode_seg_in_batches(model: CLIP, tokenizer, dataloader: DataLoader, device: torch.device,
+                          dims: List[int]) -> Tuple[Dict[int, np.ndarray], np.ndarray, List[str], np.ndarray]:
+    """Per-patch cosine similarity between image patch tokens and the prompt, for each dim.
+
+    Returns ``sims`` (dim -> (N, P) array of patch similarities), the (N, S, S) masks,
+    the captions and the negative flags.
+    """
+    model.eval()
+    dino_backbone = get_dino_backbone(model, device)
+    all_sims = {dim: [] for dim in dims}
+    all_masks, all_captions, all_negatives = [], [], []
+
+    with torch.no_grad():
+        for images, masks, captions, negatives in dataloader:
+            images = images.to(device)
+            if dino_backbone is not None:
+                feats = dino_backbone.forward_features(images)
+                images = torch.cat([feats["x_norm_clstoken"].unsqueeze(1), feats["x_norm_patchtokens"]], dim=1)
+            _, patches = model.encode_image(images, return_patches=True)
+
+            enc = tokenizer(
+                captions,
+                padding=True,
+                truncation=True,
+                max_length=model.transformer.context_length,
+                return_tensors="pt",
+            )
+            tokens = {k: v.to(device) for k, v in enc.items() if k in ("input_ids", "attention_mask")}
+            text = model.encode_text(tokens)
+
+            for dim in dims:
+                p = F.normalize(patches[..., :dim], dim=-1)
+                t = F.normalize(text[..., :dim], dim=-1)
+                all_sims[dim].append((p * t.unsqueeze(1)).sum(-1).cpu().numpy())
+
+            all_masks.append(masks.numpy() if isinstance(masks, torch.Tensor) else np.stack(masks))
+            all_captions.extend(captions)
+            if not isinstance(negatives, torch.Tensor):
+                negatives = torch.tensor(negatives, dtype=torch.bool)
+            all_negatives.append(negatives.cpu().numpy())
+
+    sims = {dim: np.concatenate(v, axis=0) for dim, v in all_sims.items()}
+    return sims, np.concatenate(all_masks, axis=0), all_captions, np.concatenate(all_negatives, axis=0)
 
 
 # ==========================================
@@ -292,6 +407,88 @@ def compute_classification_accuracy(sim_matrix: np.ndarray, img_labels: np.ndarr
         "Acc@1": top1_correct / n_samples,
         "Acc@5": top5_correct / min(5, probs.shape[1]) if probs.shape[1] >= 5 else top1_correct / n_samples
     }
+
+
+def compute_seg_metrics(sims: np.ndarray, masks: np.ndarray, negatives: np.ndarray,
+                        percentiles: List[int], image_size: int) -> Dict:
+    """Threshold-sweep segmentation metrics from patch-token similarities.
+
+    Two thresholding schemes are evaluated (the patch similarities are cosine values in
+    a margin-trained space, so no absolute scale is calibrated):
+
+      top-k% sweep   : the top-k% most similar patches of each image are predicted as
+                       foreground -> mIoU@p{k} / F1@p{k}
+      per-image mid  : threshold = (min + max) / 2 of the image's own similarity
+                       distribution -> mIoU@mid / F1@mid (adaptive to object size)
+
+    Headline metrics:
+      mIoU / F1@best : best value across all thresholds (the "IoU@threshold")
+      best_threshold : which threshold won ("p{k}" or "mid")
+
+    Negatives (no target present) are scored via their confidence:
+      Pos_maxSim / Neg_maxSim : mean best patch similarity (lower Neg = better)
+      Neg_Halluc_Rate         : fraction of negatives as confident as the 75th percentile
+                                of positives (lower = better hallucination suppression)
+    """
+    N, P = sims.shape
+    G = image_size // 14  # DINOv2 patch grid side (patch size 14)
+    cell = image_size // G
+    assert G * G == P, f"expected {G * G} patches for image_size={image_size}, got {P}"
+
+    pos = ~negatives
+    max_sim = sims.max(axis=1)
+    res: Dict = {}
+    res["num_negative"] = float((~pos).sum())
+
+    if pos.any():
+        gt = (masks > 0.5)[pos]
+        gt_area = gt.sum(axis=(1, 2))
+        s_pos = sims[pos]
+        best_iou, best_f1, best_name = -1.0, -1.0, None
+
+        def rasterize(patch_pred: np.ndarray) -> np.ndarray:
+            pred = patch_pred.reshape(-1, G, G)
+            return np.repeat(np.repeat(pred, cell, axis=2), cell, axis=1) > 0.5
+
+        def score(pred: np.ndarray):
+            inter = np.logical_and(pred, gt).sum(axis=(1, 2))
+            union = np.logical_or(pred, gt).sum(axis=(1, 2))
+            iou = np.where(union > 0, inter / np.maximum(union, 1), 1.0)
+            f1 = 2.0 * inter / np.maximum(pred.sum(axis=(1, 2)) + gt_area, 1)
+            return float(iou.mean()), float(f1.mean())
+
+        def update(name: str, iou_m: float, f1_m: float):
+            nonlocal best_iou, best_f1, best_name
+            if iou_m > best_iou:
+                best_iou, best_f1, best_name = iou_m, f1_m, name
+
+        # 1) global top-k% threshold sweep
+        for k in percentiles:
+            thr = np.percentile(s_pos, 100.0 - k, axis=1, keepdims=True)
+            iou_m, f1_m = score(rasterize(s_pos >= thr))
+            res[f"mIoU@p{k}"] = iou_m
+            res[f"F1@p{k}"] = f1_m
+            update(f"p{k}", iou_m, f1_m)
+
+        # 2) per-image adaptive threshold: midpoint of the similarity range
+        mid = (s_pos.max(axis=1, keepdims=True) + s_pos.min(axis=1, keepdims=True)) / 2.0
+        iou_m, f1_m = score(rasterize(s_pos >= mid))
+        res["mIoU@mid"] = iou_m
+        res["F1@mid"] = f1_m
+        update("mid", iou_m, f1_m)
+
+        res["mIoU"] = max(best_iou, 0.0)
+        res["best_threshold"] = best_name
+        res["F1@best"] = max(best_f1, 0.0)
+        res["Pos_maxSim"] = float(max_sim[pos].mean())
+
+    if (~pos).any():
+        res["Neg_maxSim"] = float(max_sim[~pos].mean())
+        if pos.any():
+            thr = np.percentile(max_sim[pos], 75)
+            res["Neg_Halluc_Rate"] = float((max_sim[~pos] > thr).mean())
+
+    return res
 
 
 # ==========================================
@@ -369,6 +566,38 @@ def evaluate_image_cap(model: CLIP, tokenizer, parquet_path: Path, device: torch
     }
 
 
+def evaluate_image_seg(model: CLIP, tokenizer, parquet_path: Path, device: torch.device,
+                       batch_size: int, image_size: int, mrl_dims: List[int],
+                       percentiles: List[int]) -> Dict:
+    dataset = ParquetSegDataset(str(parquet_path), image_size=image_size)
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
+
+    # probe the full embedding dimension with a single text forward pass
+    with torch.no_grad():
+        enc = tokenizer(
+            ["dimension probe"], padding=True, truncation=True,
+            max_length=model.transformer.context_length, return_tensors="pt",
+        )
+        toks = {k: v.to(device) for k, v in enc.items() if k in ("input_ids", "attention_mask")}
+        full_dim = int(model.encode_text(toks).shape[-1])
+
+    dims = sorted({full_dim} | {int(d) for d in mrl_dims if int(d) <= full_dim})
+
+    sims, masks, captions, negatives = encode_seg_in_batches(model, tokenizer, loader, device, dims)
+
+    full_metrics = compute_seg_metrics(sims[full_dim], masks, negatives, percentiles, image_size)
+    mrl_metrics = {
+        dim: compute_seg_metrics(sims[dim], masks, negatives, percentiles, image_size)
+        for dim in dims
+    }
+
+    return {
+        "num_samples": len(dataset),
+        **full_metrics,
+        "mrl_metrics": mrl_metrics
+    }
+
+
 # ==========================================
 # Report Generation
 # ==========================================
@@ -378,6 +607,8 @@ def generate_html_report(
     benchmark_root: str,
     class_results: Dict[str, Dict],
     cap_results: Dict[str, Dict],
+    seg_results: Dict[str, Dict],
+    seg_percentiles: List[int],
     mrl_dims: List[int],
     output_path: str,
 ):
@@ -419,6 +650,81 @@ def generate_html_report(
             </tr>"""
         return rows_html
 
+    def build_seg_rows(get_metrics_fn):
+        pcols = " ".join(f"<th>mIoU@top{p}%</th>" for p in seg_percentiles)
+        rows_html = ""
+        for ds_name, r in sorted(seg_results.items()):
+            m = get_metrics_fn(r)
+            if not m: continue
+
+            def fmt(key, pct=True, dec=2):
+                v = m.get(key)
+                if v is None:
+                    return "-"
+                return f"{v * 100:.{dec}f}%" if pct else f"{v:.{dec}f}"
+
+            pcells = "".join(f"<td>{fmt(f'mIoU@p{p}')}</td>" for p in seg_percentiles)
+            rows_html += f"""
+            <tr>
+                <td class="ds-name">{ds_name}</td>
+                <td>{r['num_samples']:,}</td>
+                <td>{m.get('num_negative', 0):.0f}</td>
+                <td class="metric-highlight">{fmt('mIoU')}</td>
+                <td>{m.get('best_threshold', '-')}</td>
+                {pcells}
+                <td>{fmt('mIoU@mid')}</td>
+                <td>{fmt('F1@best')}</td>
+                <td>{fmt('Pos_maxSim', pct=False, dec=3)}</td>
+                <td>{fmt('Neg_maxSim', pct=False, dec=3)}</td>
+                <td>{fmt('Neg_Halluc_Rate')}</td>
+            </tr>"""
+        return pcols, rows_html
+
+    def seg_avg_cells(get_metrics_fn):
+        keys = (["mIoU", "mIoU@mid", "F1@best", "Pos_maxSim", "Neg_maxSim", "Neg_Halluc_Rate"]
+                + [f"mIoU@p{p}" for p in seg_percentiles])
+        sums: Dict[str, float] = {}
+        counts: Dict[str, int] = {}
+        for r in seg_results.values():
+            m = get_metrics_fn(r)
+            if not m: continue
+            for k in keys:
+                if k in m:
+                    sums[k] = sums.get(k, 0.0) + m[k]
+                    counts[k] = counts.get(k, 0) + 1
+        avg = {k: sums[k] / counts[k] for k in sums}
+
+        def fmt(key, pct=True, dec=2):
+            if key not in avg:
+                return "-"
+            v = avg[key]
+            return f"{v * 100:.{dec}f}%" if pct else f"{v:.{dec}f}"
+
+        pcells = "".join(f"<td>{fmt(f'mIoU@p{p}')}</td>" for p in seg_percentiles)
+        return (f'<tr class="avg-row"><td>Average</td><td>-</td><td>-</td>'
+                f'<td>{fmt("mIoU")}</td><td>-</td>{pcells}'
+                f'<td>{fmt("mIoU@mid")}</td><td>{fmt("F1@best")}</td>'
+                f'<td>{fmt("Pos_maxSim", pct=False, dec=3)}</td><td>{fmt("Neg_maxSim", pct=False, dec=3)}</td>'
+                f'<td>{fmt("Neg_Halluc_Rate")}</td></tr>')
+
+    def seg_table(title: str, get_metrics_fn):
+        pcols, rows = build_seg_rows(get_metrics_fn)
+        avg_row = seg_avg_cells(get_metrics_fn) if seg_results else ""
+        return f"""
+    <div class="card">
+        <h3>{title}</h3>
+        <table>
+            <thead>
+                <tr><th>Dataset</th><th>Samples</th><th>Negatives</th><th>mIoU (best)</th><th>@thresh</th>{pcols}<th>mIoU@mid</th><th>F1@best</th><th>PosMaxSim</th><th>NegMaxSim</th><th>Halluc</th></tr>
+            </thead>
+            <tbody>
+                {rows}
+                {avg_row}
+            </tbody>
+        </table>
+    </div>
+    """
+
     def compute_class_avg(get_metrics_fn, keys):
         avg = defaultdict(float)
         count = len(class_results)
@@ -449,6 +755,7 @@ def generate_html_report(
     full_class_avg = compute_class_avg(lambda r: r, class_keys)
     full_cap_rows = build_cap_rows(lambda r: r)
     full_cap_avg = compute_cap_avg(lambda r: r, cap_keys)
+    full_seg_html = seg_table("Image-Segmentation Benchmarks", lambda r: r) if seg_results else ""
 
     sections_html = f"""
     <div class="section-title"><span>Full Dimension Evaluation</span> <span class="badge">Base Embeddings</span></div>
@@ -478,15 +785,20 @@ def generate_html_report(
             </tbody>
         </table>
     </div>
+
+    {full_seg_html}
     """
 
     # Generate Separate Tables for each MRL Dimension
     for dim in mrl_dims:
         dim_class_rows = build_class_rows(lambda r: r.get("mrl_metrics", {}).get(dim, {}))
         dim_class_avg = compute_class_avg(lambda r: r.get("mrl_metrics", {}).get(dim, {}), class_keys)
-        
+
         dim_cap_rows = build_cap_rows(lambda r: r.get("mrl_metrics", {}).get(dim, {}))
         dim_cap_avg = compute_cap_avg(lambda r: r.get("mrl_metrics", {}).get(dim, {}), cap_keys)
+
+        dim_seg_html = seg_table(f"Image-Segmentation Benchmarks (Dim {dim})",
+                                lambda r, dim=dim: r.get("mrl_metrics", {}).get(dim, {})) if seg_results else ""
 
         sections_html += f"""
         <div class="section-title" style="margin-top: 48px;"><span>MRL Dimension: {dim}</span> <span class="badge">Truncated Embeddings</span></div>
@@ -516,6 +828,8 @@ def generate_html_report(
                 </tbody>
             </table>
         </div>
+
+        {dim_seg_html}
         """
 
     html = f"""<!DOCTYPE html>
@@ -648,13 +962,18 @@ def generate_html_report(
 # ==========================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate CLIP checkpoint on class and caption evaluation suites with MRL classification and retrieval support.")
+    parser = argparse.ArgumentParser(description="Evaluate CLIP checkpoint on class, caption and segmentation evaluation suites with MRL support.")
     parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file")
     parser.add_argument("--output", type=str, default=None, help="Output HTML path")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--image_size", type=int, default=224)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--mrl_dims", type=int, nargs="+", default=[64, 128, 256], help="List of MRL dimensions to evaluate")
+    parser.add_argument("--seg_percentiles", type=int, nargs="+", default=[2, 5, 10, 20, 40],
+                        help="Top-k%% of patches predicted foreground for the segmentation threshold sweep")
+    parser.add_argument("--skip_class", action="store_true", help="Skip the image-class benchmarks")
+    parser.add_argument("--skip_cap", action="store_true", help="Skip the image-caption benchmarks")
+    parser.add_argument("--skip_seg", action="store_true", help="Skip the image-segmentation benchmarks")
     args = parser.parse_args()
 
     device = torch.device(args.device) if args.device else (torch.device("cuda" if torch.cuda.is_available() else "cpu"))
@@ -685,12 +1004,14 @@ def main():
     benchmark_root = Path(BENCHMARK_ROOT)
     class_dir = benchmark_root / "image-class"
     cap_dir = benchmark_root / "image-cap"
+    seg_dir = benchmark_root / "image-seg"
 
     class_results = {}
     cap_results = {}
+    seg_results = {}
 
     # 1. Evaluate image-class/
-    if class_dir.exists():
+    if not args.skip_class and class_dir.exists():
         for ds in sorted([d for d in class_dir.iterdir() if d.is_dir()]):
             print(f"\n[Image-Class] Evaluating {ds.name}...", end=" ", flush=True)
             t0 = time.time()
@@ -701,7 +1022,7 @@ def main():
             class_results[ds.name] = res
 
     # 2. Evaluate image-cap/
-    if cap_dir.exists():
+    if not args.skip_cap and cap_dir.exists():
         parquet_files = sorted(list(cap_dir.glob("*.parquet")))
         for p_file in parquet_files:
             ds_name = p_file.stem
@@ -713,9 +1034,25 @@ def main():
                 print(f"   -> MRL Dim {dim}: T2I R@1: {mrl_res['T2I_R@1']*100:.2f}%")
             cap_results[ds_name] = res
 
-    # 3. Generate HTML Report
+    # 3. Evaluate image-seg/ (patch-level segmentation from text prompts)
+    if not args.skip_seg and seg_dir.exists():
+        seg_files = sorted(seg_dir.glob("*.parquet"))
+        for p_file in seg_files:
+            ds_name = p_file.stem
+            print(f"\n[Image-Seg] Evaluating {ds_name}...", end=" ", flush=True)
+            t0 = time.time()
+            res = evaluate_image_seg(model, tokenizer, p_file, device, args.batch_size,
+                                     args.image_size, args.mrl_dims, args.seg_percentiles)
+            print(f"done ({time.time()-t0:.1f}s) | mIoU@best: {res.get('mIoU', 0)*100:.2f}% "
+                  f"(threshold: {res.get('best_threshold', '-')})")
+            for dim, mrl_res in res["mrl_metrics"].items():
+                print(f"   -> MRL Dim {dim}: mIoU@best: {mrl_res.get('mIoU', 0)*100:.2f}%")
+            seg_results[ds_name] = res
+
+    # 4. Generate HTML Report
     output_path = args.output or f"eval_report_{Path(args.ckpt_path).stem}_mrl.html"
-    generate_html_report(args.ckpt_path, BENCHMARK_ROOT, class_results, cap_results, args.mrl_dims, output_path)
+    generate_html_report(args.ckpt_path, BENCHMARK_ROOT, class_results, cap_results,
+                         seg_results, args.seg_percentiles, args.mrl_dims, output_path)
 
 
 if __name__ == "__main__":

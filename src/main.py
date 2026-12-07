@@ -53,6 +53,9 @@ class CLIPLightningModule(pl.LightningModule):
         projection_num_layers: int = 1,  # transformer only
         projection_num_heads: int = 8,   # transformer only (must divide embed_dim)
         projection_ff_dim: int = 1024,   # transformer only; <=0 -> 4 * embed_dim
+        split_projection_heads: bool = False,  # CLS and patches get separate embed_dim->embed_dim
+                                               # linears on top of the shared projection body
+                                               # (identity-initialised)
         image_resolution: int = 224,
         vision_patch_size: int = 14,
         context_length: int = 256,
@@ -77,6 +80,10 @@ class CLIPLightningModule(pl.LightningModule):
         w_dense_cap_cf: float = 1.0,  # whole dense caption (positive) vs. whole counterfactual
                                       # paragraph (negative) <-> image (needs precomputed cf states)
         w_region: float = 1.0,  # only used when use_masks is True
+        w_region_t2i: float = 0.0,  # keyword -> region patch (single-positive SigLIP; the reverse
+                                    # direction of the region loss, with cross-image negatives)
+        w_dense_t2i: float = 0.0,  # dense sentence -> image, the text->image direction as its own
+                                   # multi-positive objective (cross-image negatives)
         # counterfactual margin loss (applied to the dense sentences and the keywords)
         w_counter: float = 1.0,
         counter_margin: float = 0.2,  # m in the margin term m * (1 - s(a+, a-))
@@ -146,6 +153,7 @@ class CLIPLightningModule(pl.LightningModule):
             projection_num_layers=projection_num_layers,
             projection_num_heads=projection_num_heads,
             projection_ff_dim=projection_ff_dim,
+            split_projection=split_projection_heads,
             **logit_kwargs,
         )
         # print(self.model)
@@ -267,12 +275,14 @@ class CLIPLightningModule(pl.LightningModule):
             "translated_consistency": h.w_translated_consistency,
             "dense_cap": h.w_dense_cap, "dense_cap_cf": h.w_dense_cap_cf,
             "dense": h.w_dense, "dense_counter": h.w_counter, "dense_threshold": h.w_threshold,
+            "dense_t2i": h.w_dense_t2i,
             "kw_counter": h.w_counter, "kw_threshold": h.w_threshold,
-            "region": h.w_region, "uniform": h.w_uniform, "silhouette": h.w_silhouette,
+            "region": h.w_region, "region_t2i": h.w_region_t2i,
+            "uniform": h.w_uniform, "silhouette": h.w_silhouette,
             "relational": h.w_relational,
         }
 
-    def calculate_losses(self, batch, img, patches, h, B, use_regions) -> Tuple:
+    def calculate_losses(self, batch, img, img_dense, patches, h, B, use_regions) -> Tuple:
         full_dim = img.shape[-1]
         dims = self._mrl_dims(h, full_dim)
         mrl = bool(getattr(h, "use_mrl", False)) and len(dims) > 1
@@ -292,7 +302,7 @@ class CLIPLightningModule(pl.LightningModule):
             emb["cap"] = self.text_group(batch, "cap_emb", "cap_tokens")
         if h.w_dense_cap_cf > 0 and "cf_cap_emb" in batch and "cap_emb" in batch:
             emb["cf_cap"] = F.normalize(self.model.encode_text_emb(batch["cf_cap_emb"]), dim=-1)
-        if h.w_dense > 0 and ("dense_emb" in batch or "dense_tokens" in batch):
+        if (h.w_dense > 0 or h.w_dense_t2i > 0) and ("dense_emb" in batch or "dense_tokens" in batch):
             emb["dense"] = self.text_group(batch, "dense_emb", "dense_tokens")
         if h.use_keywords and ("kw_emb" in batch or "kw_tokens" in batch):
             emb["kw"] = self.text_group(batch, "kw_emb", "kw_tokens")
@@ -329,6 +339,8 @@ class CLIPLightningModule(pl.LightningModule):
         def loss_at(d: int, is_full: bool) -> Dict[str, torch.Tensor]:
             se = {k: sl(v, d) for k, v in emb.items()}
             i = sl(img, d)
+            # split heads: the dense objectives train the CLS token through the dense head
+            i_dense = i if img_dense is img else sl(img_dense, d)
             out: Dict[str, torch.Tensor] = {}
             uni: List[torch.Tensor] = []   # text embeddings fed to the uniformity loss
             pg: List[Tuple[torch.Tensor, torch.Tensor]] = []  # (text, pos) fed to the silhouette loss
@@ -356,7 +368,7 @@ class CLIPLightningModule(pl.LightningModule):
 
             # 2a) whole dense caption <-> image (GCL over the full caption)
             if "cap" in se and h.w_dense_cap > 0:
-                out["dense_cap"] = self.pair_loss(self.model.logits(i, se["cap"]), eye)
+                out["dense_cap"] = self.pair_loss(self.model.logits(i_dense, se["cap"]), eye)
 
             # 2c) whole-paragraph contrastive: the dense paragraph is the positive, the whole
             # counterfactual paragraph (cf_dense_caption row 0) and the other in-batch paragraphs
@@ -366,19 +378,25 @@ class CLIPLightningModule(pl.LightningModule):
                 bank = torch.cat([se["cap"], se["cf_cap"][cf_valid]], 0)  # (B + Bv, d); 0..B-1 positive
                 pos = torch.zeros(B, bank.shape[0], dtype=torch.bool, device=dev)
                 pos[ar, ar] = True
-                out["dense_cap_cf"] = self.pair_loss(self.model.logits(i, bank), pos)
+                out["dense_cap_cf"] = self.pair_loss(self.model.logits(i_dense, bank), pos)
                 uni.append(bank)
 
             # 2b) dense sentences: multi-positive contrastive + counterfactual margin + threshold
             if "dense" in se:
                 dt = se["dense"]
-                out["dense"] = self.pair_loss(self.model.logits(i, dt), batch["dense_pos"])
+                out["dense"] = self.pair_loss(self.model.logits(i_dense, dt), batch["dense_pos"])
+                if h.w_dense_t2i > 0:
+                    # 2d) sentence -> image: the text->image direction as its own objective.
+                    # Same multi-positive mask transposed (sentence rows, image columns), so
+                    # sentences are pulled to their owner image(s) and pushed away from every
+                    # other image's embedding in the batch.
+                    out["dense_t2i"] = self.pair_loss(self.model.logits(dt, i_dense), batch["dense_pos"].T)
                 uni.append(dt)
                 pg.append((dt, batch["dense_pos"]))
                 if h.w_counter > 0:
-                    out["dense_counter"] = self.counter_loss(i, dt, batch["dense_pos"], batch["dense_neg"])
+                    out["dense_counter"] = self.counter_loss(i_dense, dt, batch["dense_pos"], batch["dense_neg"])
                 if h.w_threshold > 0:
-                    out["dense_threshold"] = self.threshold_loss(i, dt, batch["dense_pos"], batch["dense_neg"])
+                    out["dense_threshold"] = self.threshold_loss(i_dense, dt, batch["dense_pos"], batch["dense_neg"])
 
             # 3) keywords: positive combinations vs. absent / swapped-keyword negatives
             if "kw" in se:
@@ -394,11 +412,24 @@ class CLIPLightningModule(pl.LightningModule):
             if "region" in se and region_pos is not None:
                 rt = sl(region_txt, d)
                 out["region"] = self.pair_loss(self.model.logits(se["region"][region_valid], rt), region_pos)
+                if h.w_region_t2i > 0:
+                    # 4b) keyword -> region patch: the reverse direction, single-positive and
+                    # matching the eval task exactly — each valid region's keyword is a query,
+                    # its own region the sole positive, every other region in the batch a
+                    # negative (including same-keyword regions from other images).
+                    kq = rt[batch["region_txt"][region_valid]]  # (N, d): keyword of each valid region
+                    rp = se["region"][region_valid]             # (N, d): the valid region embeddings
+                    n = int(rp.shape[0])
+                    if n > 1:
+                        pos_n = torch.eye(n, dtype=torch.bool, device=dev)
+                        out["region_t2i"] = self.pair_loss(self.model.logits(kq, rp), pos_n)
 
             # 5) uniformity (images and texts averaged). Geometry terms are full-width only:
             # running them for every Matryoshka prefix repeats O(N^2) work with little benefit.
             if is_full and h.w_uniform > 0:
                 u = self.uniform_loss(i)
+                if i_dense is not i:  # split heads: spread the dense head's image space too
+                    u = 0.5 * (u + self.uniform_loss(i_dense))
                 if uni:
                     u = 0.5 * (u + self.uniform_loss(torch.cat(uni, 0)))
                 out["uniform"] = u
@@ -445,16 +476,33 @@ class CLIPLightningModule(pl.LightningModule):
         h = self.hparams
         images = batch["images"] if "images" in batch else batch["image_emb"]
         B = images.shape[0]
-        use_regions = h.use_masks and h.w_region > 0 and "region_cov" in batch
+        use_regions = h.use_masks and (h.w_region > 0 or h.w_region_t2i > 0) and "region_cov" in batch
+        split = self.model.visual.split_projection
+        dense_active = (h.w_dense > 0 or h.w_dense_cap > 0 or h.w_dense_cap_cf > 0
+                        or h.w_dense_t2i > 0)
 
-        patches = None
-        if use_regions:
-            cls, patches = self.model.encode_image(images, return_patches=True)
+        if split and dense_active:
+            # Split heads: global objectives use the global head; the dense and region
+            # objectives use the dense head (CLS and patches through it). One backbone pass;
+            # the shared projection body runs per input group.
+            if use_regions:
+                cls, cls_dense, patches = self.model.encode_image(images, return_patches=True,
+                                                                  return_dense_cls=True)
+            else:
+                cls, cls_dense = self.model.encode_image(images, return_dense_cls=True)
+                patches = None
+            img = F.normalize(cls, dim=-1)
+            img_dense = F.normalize(cls_dense, dim=-1)
         else:
-            cls = self.model.encode_image(images)
-        img = F.normalize(cls, dim=-1)
+            patches = None
+            if use_regions:
+                cls, patches = self.model.encode_image(images, return_patches=True)
+            else:
+                cls = self.model.encode_image(images)
+            img = F.normalize(cls, dim=-1)
+            img_dense = img
 
-        total, losses = self.calculate_losses(batch, img, patches, h, B, use_regions)
+        total, losses = self.calculate_losses(batch, img, img_dense, patches, h, B, use_regions)
         return total, losses, img, patches
     
 
@@ -681,6 +729,25 @@ class CLIPLightningModule(pl.LightningModule):
             return
         if logs and self.trainer is not None:
             self.log_dict(logs, on_step=True, on_epoch=False)
+            self._dump_monitoring_jsonl(logs)
+
+    def _dump_monitoring_jsonl(self, logs: Dict[str, float]) -> None:
+        """Append the monitoring snapshot to <default_root_dir>/monitoring.jsonl (local, wandb-free).
+
+        DDP note: only rank 0 reaches this point, so we must NOT call ``trainer.log_dir``
+        here - under DDP that property performs a strategy.broadcast (a collective), and a
+        rank-0-only call desynchronises the collective sequence (deadlock). ``default_root_dir``
+        is a plain attribute and needs no version discovery.
+        """
+        try:
+            import json
+            root = self.trainer.default_root_dir
+            if not root:
+                return
+            with open(Path(root) / "monitoring.jsonl", "a") as f:
+                f.write(json.dumps({"step": int(self.trainer.global_step), **logs}) + "\n")
+        except Exception:
+            pass
 
     def _primary_text(self, batch) -> Optional[torch.Tensor]:
         """Main per-image text embedding (summary, else full caption) for distribution/retrieval."""
@@ -809,6 +876,11 @@ class MyLightningCLI(LightningCLI):
         parser.add_argument("--init_ckpt_path", type=str, default=None,
                             help="Warm start: load only the model weights from this checkpoint and "
                                  "start a fresh optimizer/scheduler/epoch (fine-tune from a ckpt)")
+        parser.add_argument("--stop_epoch", type=int, default=None,
+                            help="Chunked campaign: stop cleanly after this (1-based) epoch so the "
+                                 "orchestrator can evaluate, then resume via --ckpt_path. "
+                                 "max_epochs must stay fixed across chunks to keep the LR schedule "
+                                 "shape stable.")
         # Weights & Biases tracking (see `use_wandb` in config.yaml)
         parser.add_argument("--use_wandb", action="store_true",
                             help="Log losses, metrics, GPU utilisation, lr and hparams to W&B")
@@ -835,6 +907,32 @@ class MyLightningCLI(LightningCLI):
             ("model.w_translated", "model.w_translated_consistency"), "data.use_translated",
             compute_fn=lambda gcl, consistency: gcl > 0 or consistency > 0)
         parser.link_arguments("model.use_keywords", "data.use_keywords")
+
+
+class StopAtEpochCallback(Callback):
+    """Stop cleanly once the given number of epochs has completed (chunked campaigns).
+
+    ``stop_epoch`` is 1-based inclusive: with ``stop_epoch=5`` training stops right after
+    epoch 5 finishes (its checkpoint is already saved), so an external orchestrator can
+    evaluate and then resume from that checkpoint. All DDP ranks read the same config, so
+    every rank sets ``trainer.should_stop`` together and the teardown stays in lock-step.
+    ``max_epochs`` is intentionally NOT lowered per chunk: the LR schedule's
+    ``estimated_stepping_batches`` is derived from it, so keeping it fixed preserves the
+    cosine shape across chunked resumes.
+    """
+
+    def __init__(self, stop_epoch: int):
+        super().__init__()
+        self.stop_epoch = int(stop_epoch)
+        self._stopped = False
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        if not self._stopped and (trainer.current_epoch + 1) >= self.stop_epoch:
+            self._stopped = True
+            trainer.should_stop = True
+            if trainer.global_rank == 0:
+                print(f"[StopAtEpoch] stop_epoch={self.stop_epoch} reached, stopping after "
+                      f"epoch {trainer.current_epoch} (global_step={trainer.global_step})")
 
 
 class MetricsCSVCallback(Callback):
@@ -1087,6 +1185,12 @@ def cli_main(default_config_filename="./configs/default.yaml"):
     cli.trainer.callbacks.append(
         SystemMetricsCallback(every_n_steps=config.get("wandb_every_n_steps", 50))
     )
+
+    stop_epoch = config.get("stop_epoch")
+    if stop_epoch:
+        cli.trainer.callbacks.append(StopAtEpochCallback(stop_epoch))
+        print(f"[campaign] stop_epoch={stop_epoch}: will stop cleanly after epoch "
+              f"{int(stop_epoch)} (max_epochs stays {cli.trainer.max_epochs})")
 
     dirname_cfg = Path(default_config_filename).parent
     dir_log_cfg = Path(cli.trainer.log_dir) / dirname_cfg

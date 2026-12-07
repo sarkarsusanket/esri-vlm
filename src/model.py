@@ -653,7 +653,7 @@ class DINOv2ImageTower(nn.Module):
                  image_resolution: int = 224, freeze: bool = True, precomputed: bool = False,
                  projection_type: str = "linear_probe", projection_dropout: float = 0.0,
                  projection_num_layers: int = 1, projection_num_heads: int = 8,
-                 projection_ff_dim: int = 1024):
+                 projection_ff_dim: int = 1024, split_projection: bool = False):
         super().__init__()
         self.precomputed = precomputed
         self.model_name = model_name
@@ -690,6 +690,18 @@ class DINOv2ImageTower(nn.Module):
             ff_dim=projection_ff_dim,
         )
 
+        # Optional split final projections: the shared ``self.proj`` body (the 2-layer
+        # transformer — the only unfrozen part) stays common, but the CLS token and the
+        # patch tokens then pass through separate embed_dim -> embed_dim linears.
+        # Identity-initialised (no bias) so that at init the split model is *exactly* the
+        # shared one, keeping the comparison fair.
+        self.split_projection = bool(split_projection)
+        if self.split_projection:
+            self.proj_global = nn.Linear(embed_dim, embed_dim, bias=False)
+            self.proj_dense = nn.Linear(embed_dim, embed_dim, bias=False)
+            nn.init.eye_(self.proj_global.weight)
+            nn.init.eye_(self.proj_dense.weight)
+
         if freeze and self.backbone is not None:
             for p in self.backbone.parameters():
                 p.requires_grad_(False)
@@ -705,38 +717,59 @@ class DINOv2ImageTower(nn.Module):
             self.backbone.eval()
         return self
 
-    def forward(self, x: torch.Tensor, return_patches: bool = False):
+    def _project(self, x: torch.Tensor, head: str) -> torch.Tensor:
+        """Shared projection body, then the head's final linear when split_projection is on.
+
+        ``head`` is ``"global"`` (CLS / global retrieval) or ``"dense"`` (patches, dense and
+        region objectives). Without split heads both map to the same shared projection.
+        """
+        y = self.proj(x)
+        if not self.split_projection:
+            return y
+        return self.proj_global(y) if head == "global" else self.proj_dense(y)
+
+    def forward(self, x: torch.Tensor, return_patches: bool = False,
+                return_dense_cls: bool = False):
+        """Project the CLS token (global head) and, optionally, the patches (dense head).
+
+        With ``return_dense_cls=True`` (requires ``split_projection=True``) the CLS token is
+        additionally projected through the *dense* head, for the dense objectives that the
+        split-head recipe trains on the dense head. Returns
+        ``(cls)`` / ``(cls, patches)`` / ``(cls, cls_dense)`` / ``(cls, cls_dense, patches)``.
+        """
+        if return_dense_cls and not self.split_projection:
+            raise ValueError("return_dense_cls=True requires split_projection=True")
         dtype = self.dtype
 
         if self.precomputed:
             if x.ndim == 2:  # CLS-only features (B, D) from cls_only data loading
-                if return_patches:
-                    raise ValueError("return_patches=True needs full (B, 1 + P, D) features; "
-                                     "got CLS-only (B, D). Use cls_only=False when use_masks=True")
                 if x.shape[-1] != self.hidden_dim:
                     raise ValueError(f"CLS features must have shape (B, {self.hidden_dim}), got {tuple(x.shape)}")
-                return self.proj(x.to(dtype))
-            if x.ndim != 3 or x.shape[-1] != self.hidden_dim:
-                raise ValueError(
-                    f"precomputed DINOv2 features must have shape (B, 1 + P, {self.hidden_dim}), "
-                    f"got {tuple(x.shape)}")
-            cls = self.proj(x[:, 0].to(dtype))
-            if return_patches:
-                return cls, self.proj(x[:, 1:].to(dtype))
-            return cls
-
-        feats = self.backbone.forward_features(x)
-        cls = feats["x_norm_clstoken"]
-        if self.freeze:
-            cls = cls.detach()
-        cls = self.proj(cls.to(dtype))
-
-        if return_patches:
-            patches = feats["x_norm_patchtokens"]
+                cls_in, patch_in = x, None
+            else:
+                if x.ndim != 3 or x.shape[-1] != self.hidden_dim:
+                    raise ValueError(
+                        f"precomputed DINOv2 features must have shape (B, 1 + P, {self.hidden_dim}), "
+                        f"got {tuple(x.shape)}")
+                cls_in, patch_in = x[:, 0], x[:, 1:]
+        else:
+            feats = self.backbone.forward_features(x)
+            cls_in, patch_in = feats["x_norm_clstoken"], feats["x_norm_patchtokens"]
             if self.freeze:
-                patches = patches.detach()
-            return cls, self.proj(patches.to(dtype))
-        return cls
+                cls_in, patch_in = cls_in.detach(), patch_in.detach()
+
+        cls = self._project(cls_in.to(dtype), "global")
+        if not (return_patches or return_dense_cls):
+            return cls
+        if patch_in is None:
+            raise ValueError("return_patches/return_dense_cls need full (B, 1 + P, D) features; "
+                             "got CLS-only (B, D). Use cls_only=False when use_masks=True")
+        if return_dense_cls:
+            cls_dense = self._project(cls_in.to(dtype), "dense")
+            if return_patches:
+                return cls, cls_dense, self._project(patch_in.to(dtype), "dense")
+            return cls, cls_dense
+        return cls, self._project(patch_in.to(dtype), "dense")
 
     def encode_pre(self, x: torch.Tensor) -> torch.Tensor:
         """Pooled backbone output *before* the linear projector, (B, hidden_dim).
@@ -926,6 +959,9 @@ class CLIP(nn.Module):
         projection_num_layers: int = 1,  # transformer only
         projection_num_heads: int = 8,   # transformer only (must divide embed_dim)
         projection_ff_dim: int = 1024,   # transformer only; <=0 -> 4 * embed_dim
+        # split final image projections: CLS and patches pass through separate
+        # embed_dim->embed_dim linears on top of the shared projection body (identity at init)
+        split_projection: bool = False,
         # logit scale / bias (SigLIP uses scale=log(10) and a learnable bias=-10)
         logit_scale_init: float = float(np.log(1 / 0.07)),
         use_logit_bias: bool = False,
@@ -954,6 +990,7 @@ class CLIP(nn.Module):
             projection_num_layers=image_num_layers,
             projection_num_heads=projection_num_heads,
             projection_ff_dim=projection_ff_dim,
+            split_projection=split_projection,
         )
         self.transformer = QwenTextTower(
             model_name=text_model_name,
@@ -981,8 +1018,10 @@ class CLIP(nn.Module):
     def dtype(self):
         return self.visual.dtype
 
-    def encode_image(self, image, return_patches: bool = False):
-        return self.visual(image.type(self.dtype), return_patches=return_patches)
+    def encode_image(self, image, return_patches: bool = False,
+                     return_dense_cls: bool = False):
+        return self.visual(image.type(self.dtype), return_patches=return_patches,
+                           return_dense_cls=return_dense_cls)
 
     def encode_text(self, tokens):
         if isinstance(tokens, dict):
