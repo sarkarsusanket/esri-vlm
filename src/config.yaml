@@ -9,8 +9,9 @@ wandb_every_n_steps: 100       # sampling cadence for GPU/CPU/RAM metrics
 # ---- checkpoints
 ckpt_path: null                # exact resume: restores weights + optimizer + scheduler + epoch/step
                                # e.g. /path/to/lightning_logs/version_0/checkpoints/last.ckpt
-init_ckpt_path: null           # warm start / "starter": loads ONLY model weights, fresh optimizer,
-                               # scheduler and epoch (use this to fine-tune from another run)
+init_ckpt_path: /home/susanket/esri-vlm/esri-vlm/final-stage1/checkpoints/epoch=345-step=2043822.ckpt
+                               # warm start / "starter": loads ONLY model weights, fresh optimizer,
+                               # scheduler and epoch (continue the images3 MLP on datav2)
 
 model:
   # ---- pretrained towers (embeddings are just projected into the shared space)
@@ -26,14 +27,14 @@ model:
                                         # regions use keyword_eos/ (summed individual keyword states)
   # ---- projected embedding space
   embed_dim: 256
-  projection_type: transformer_image  # linear_probe | mlp | transformer | transformer_image
+  projection_type: mlp  # linear_probe | mlp | transformer | transformer_image
                                  # mlp: LayerNorm -> W_in -> residual W2 GELU(W1 h) -> LayerNorm
                                  # transformer: LayerNorm -> W_in -> TransformerEncoder -> LayerNorm
                                  # transformer_image: 2-layer TransformerEncoder head on the image
                                  #   encoder only; the text tower stays frozen (linear-probe head)
                                  # image and text heads have independent weights
   projection_dropout: 0.0        # mlp / transformer
-  projection_num_layers: 2       # transformer only
+  projection_num_layers: 1       # transformer only
   projection_num_heads: 8        # transformer only; must divide embed_dim
   projection_ff_dim: 1024        # transformer only; <=0 -> 4 * embed_dim
   image_resolution: 224        # also forwarded to the datamodule
@@ -131,3 +132,4 @@ trainer:
   max_epochs: 500
   precision:  bf16-mixed
   accumulate_grad_batches: 1
+  default_root_dir: /home/susanket/esri-vlm/esri-vlm/final-stage2

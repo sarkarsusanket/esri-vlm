@@ -347,7 +347,17 @@ class CLIPLightningModule(pl.LightningModule):
 
             # 1) GCL: global contrastive loss (summary caption <-> image CLS)
             if "global" in se and h.w_global > 0:
-                out["global"] = self.pair_loss(self.model.logits(i, se["global"]), eye)
+                # If the batch supplies caption-group ids, the positive for image i is *every*
+                # caption matching its class, not just the diagonal. On the sft2 global dataset a
+                # single caption ("desert") is shared by hundreds of images, so a diagonal-only
+                # mask would tell the model to match a caption and treat that same caption as a
+                # negative at once (contradictory gradients). Fall back to eye when ids are absent
+                # so every other config (dense/region, which never emit global_cap_id) is unchanged.
+                gpos = eye
+                if "global_cap_id" in batch:
+                    cid = batch["global_cap_id"].to(dev)
+                    gpos = (cid.unsqueeze(0) == cid.unsqueeze(1))
+                out["global"] = self.pair_loss(self.model.logits(i, se["global"]), gpos)
 
             # 1b) multilingual GCL: translated summary <-> image CLS. Only the rows that actually
             # have a translation are positives (translated_img maps each translation to its image);

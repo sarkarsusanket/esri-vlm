@@ -3,7 +3,7 @@ seed_everything: 0
 trainer:
   accelerator: auto
   strategy: auto
-  devices: auto
+  devices: '3'
   num_nodes: 1
   precision: bf16-mixed
   logger: null
@@ -39,7 +39,7 @@ trainer:
   plugins: null
   sync_batchnorm: false
   reload_dataloaders_every_n_epochs: 0
-  default_root_dir: null
+  default_root_dir: /home/susanket/esri-vlm/esri-vlm/final-stage2
   enable_autolog_hparams: true
   model_registry: null
 model:
@@ -52,9 +52,9 @@ model:
   precomputed_text: true
   load_text_backbone: null
   embed_dim: 256
-  projection_type: transformer_image
+  projection_type: mlp
   projection_dropout: 0.0
-  projection_num_layers: 2
+  projection_num_layers: 1
   projection_num_heads: 8
   projection_ff_dim: 1024
   split_projection_heads: false
@@ -118,7 +118,7 @@ data:
   keyword_negs: 2
   keyword_hard_negs: 1
   keyword_hard_neg_swap: 1
-  mask_subdir: osm
+  mask_subdir: masks
   max_regions_per_image: 8
   region_template: '{}'
   keyword_emb_dir: keyword_eos
@@ -128,8 +128,8 @@ data:
   hflip_prob: 0.0
   row_group_cache: 4
 watchmodel: false
-ckpt_path: /home/susanket/esri-vlm/src/esri-vlm/siyu9apz/checkpoints/epoch=25-step=45786.ckpt
-init_ckpt_path: null
+ckpt_path: null
+init_ckpt_path: /home/susanket/esri-vlm/esri-vlm/final-stage1/checkpoints/epoch=345-step=2043822.ckpt
 stop_epoch: null
 use_wandb: true
 wandb_project: esri-vlm
