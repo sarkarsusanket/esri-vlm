@@ -157,7 +157,9 @@ class DataV2Index:
         if arr is None:
             arr = self._dino[rec.dino_shard] = np.load(
                 self.image_l / f"shard_{rec.dino_shard:04d}.npy", mmap_mode="r")
-        return np.array(arr[rec.dino_offset], dtype=np.float32)  # (257, 1024)
+        # keep fp16 end-to-end (the store is fp16): halves worker memory churn vs an fp32 copy;
+        # the model upcasts on the GPU before the first matmul
+        return np.array(arr[rec.dino_offset], dtype=np.float16)  # (257, 1024)
 
     def _emb(self, rec: Record, col: str) -> Optional[np.ndarray]:
         d = self._cap[rec.cap_shard][f"{col}_dir"]
@@ -322,9 +324,11 @@ class DataV2DataModule(pl.LightningDataModule):
     def train_dataloader(self) -> DataLoader:
         h = self.hparams
         return DataLoader(self.train_dataset, batch_size=h.batch_size, num_workers=h.num_workers,
-                          shuffle=True, pin_memory=True, drop_last=True, collate_fn=self.collator)
+                          shuffle=True, pin_memory=True, drop_last=True, collate_fn=self.collator,
+                          persistent_workers=h.num_workers > 0)
 
     def val_dataloader(self) -> DataLoader:
         h = self.hparams
         return DataLoader(self.val_dataset, batch_size=h.batch_size, num_workers=h.num_workers,
-                          shuffle=False, pin_memory=True, collate_fn=self.collator)
+                          shuffle=False, pin_memory=True, collate_fn=self.collator,
+                          persistent_workers=h.num_workers > 0)
