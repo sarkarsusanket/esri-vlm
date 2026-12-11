@@ -1,6 +1,20 @@
 """
 Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption + Segmentation Datasets with MRL Support)
 
+Compatible with the **simplified SigLIP** model in `src/model.py`:
+
+    * frozen **DINOv2-ViT-L/14** backbone  -> (B, 257, 1024) CLS+patch features (in_dim)
+    * frozen **Qwen3-Embedding-0.6B**      -> (N, 1024) EOS states               (in_dim)
+    * trained **CLIP(in_dim=1024, embed_dim=512)** head:
+        - image : input projection + 2-layer transformer over the 257 tokens
+        - text  : input projection + 2-layer residual MLP over the EOS state
+    * `encode_image` / `encode_text` both return **L2-normalised** vectors, so all
+      similarities below are plain cosines (no logit scale/bias, no modality-gap removal).
+
+The checkpoint is a Lightning file with `hyper_parameters` (in_dim, embed_dim, ...) and a
+`state_dict` whose keys carry the `model.` prefix (model.img_in_proj / model.text_in_proj /
+model.image_head / model.text_head / model.logit_scale / model.logit_bias).
+
 Evaluation categories (all under BENCHMARK_ROOT=/data/susanket/vlm/eval):
   1. image-class/   class subfolders           -> Acc@1/5, T2I/I2T retrieval
   2. image-cap/     *.parquet (image+caption)  -> 1:1 T2I/I2T retrieval
@@ -20,7 +34,11 @@ Usage:
     python eval/eval.py --ckpt_path <ckpt> --seg_percentiles 2 5 10 20 40   # threshold sweep
 """
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+# Pin the /data HF cache (Qwen3-Embedding-0.6B) and stay offline. MUST be set before
+# `transformers` is imported below.
+os.environ.setdefault("HF_HOME", "/data/susanket/.cache/huggingface")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1,2")
 
 
 import argparse
@@ -39,63 +57,132 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
-from transformers import AutoTokenizer
+from transformers import AutoModel, AutoTokenizer
 
 sys.path.append(rf"/home/susanket/esri-vlm/src")
 sys.path.append(rf"/home/susanket/esri-vlm")
-from model import CLIP, build_model
-from main import CLIPLightningModule
-from sft.loader import load_pretrained_clip
+from model import CLIP
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
 BENCHMARK_ROOT = rf"/data/susanket/vlm/eval"
 
-
+# Frozen backbones (must match the precomputed training features exactly)
+DINOV2_REPO = "facebookresearch/dinov2"
+DINOV2_NAME = "dinov2_vitl14"                                   # CLS + 256 patches, 1024-d
+DINO_WEIGHTS = "/home/susanket/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth"
+TEXT_MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"                    # EOS-state text tower
+TEXT_MAX_LENGTH = 256                                            # prompt tokens (explicit EOS appended on top)
 
 
 # ==========================================
-# Checkpoint loading
+# Model loading (new simplified SigLIP + frozen backbones)
 # ==========================================
 
-def is_sft_checkpoint(ckpt: dict) -> bool:
-    """SFT checkpoints store the base pretraining checkpoint + precomputed features switch."""
-    hp = ckpt.get("hyper_parameters", {})
-    return "ckpt_path" in hp and "precomputed_features" in hp
+class VLM:
+    """New simplified SigLIP: frozen DINOv2-ViT-L/14 + frozen Qwen3-0.6B + trained CLIP head.
+
+    Exposes the `encode_image(pixels, return_patches=...)` / `encode_text(texts)` signatures the
+    eval pipeline uses, so the metric + report code is unchanged. Both encoders return
+    L2-normalised vectors (dot == cosine).
+    """
+
+    def __init__(self, clip_head: CLIP, dino, text_model, tokenizer, device: torch.device):
+        self.clip_head = clip_head
+        self.dino = dino
+        self.text_model = text_model
+        self.tokenizer = tokenizer
+        self.device = device
+        self.embed_dim = int(clip_head.embed_dim)
+        self.in_dim = int(clip_head.in_dim)
+        self.eos_id = tokenizer.eos_token_id
+        self.pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    # ------------------------------------------------------------------ image
+    def _dino_feats(self, pixels: torch.Tensor) -> torch.Tensor:
+        """(B,3,H,W) ImageNet-normalised pixels -> (B, 1+P, in_dim) DINOv2 CLS+patch features."""
+        x = pixels.to(self.device, torch.float16)
+        out = self.dino.forward_features(x)
+        return torch.cat([out["x_norm_clstoken"].unsqueeze(1), out["x_norm_patchtokens"]], dim=1)
+
+    @torch.inference_mode()
+    def encode_image(self, pixels: torch.Tensor, return_patches: bool = False):
+        """pixels (B,3,H,W) -> cls (B,D) [and patches (B,P,D) when return_patches], both normalised."""
+        feats = self._dino_feats(pixels)
+        cls, patches = self.clip_head.encode_image(feats.float())
+        if return_patches:
+            return cls, patches
+        return cls
+
+    # ------------------------------------------------------------------- text
+    @torch.inference_mode()
+    def encode_text(self, texts: List[str], batch_size: int = 256) -> torch.Tensor:
+        """list[str] -> (N, D) normalised embeddings via Qwen3 EOS state + trained text head.
+
+        Matches the precompute convention: tokens without special tokens + an explicit EOS,
+        right-padded, hidden state gathered at the EOS position.
+        """
+        outs: List[torch.Tensor] = []
+        for i in range(0, len(texts), batch_size):
+            batch = [str(t) for t in texts[i:i + batch_size]]
+            ids = self.tokenizer(
+                batch, add_special_tokens=False, truncation=True,
+                max_length=TEXT_MAX_LENGTH - 1,
+            )["input_ids"]
+            ids = [x + [self.eos_id] for x in ids]
+            L = max(len(x) for x in ids)
+            input_ids = torch.full((len(ids), L), self.pad_id, dtype=torch.long)
+            attn = torch.zeros((len(ids), L), dtype=torch.long)
+            for r, x in enumerate(ids):
+                input_ids[r, :len(x)] = torch.tensor(x, dtype=torch.long)
+                attn[r, :len(x)] = 1
+            input_ids, attn = input_ids.to(self.device), attn.to(self.device)
+            h = self.text_model(input_ids=input_ids, attention_mask=attn).last_hidden_state
+            last = attn.sum(dim=1) - 1                                  # EOS position (right pad)
+            eos = h[torch.arange(len(ids), device=self.device), last].float()
+            outs.append(self.clip_head.encode_text(eos))
+        return torch.cat(outs, dim=0)
 
 
-def load_sft_clip(ckpt: dict, device: torch.device):
-    """Rebuild a full CLIP from an SFT checkpoint (both full-backbone and precomputed modes)."""
-    hp = dict(ckpt["hyper_parameters"])
-    clip, tokenizer, _ = load_pretrained_clip(
-        ckpt_path=hp["ckpt_path"],
-        freeze_image_tower=True,
-        freeze_text_tower=True,
-        text_cache_size=0,
-        device=str(device),
-        verbose=False,
-    )
-    state = ckpt["state_dict"]
+def load_dino_vitl14(device: torch.device):
+    """Frozen DINOv2-ViT-L/14 from the local torch-hub cache + local weights (offline-friendly)."""
+    try:
+        dino = torch.hub.load(DINOV2_REPO, DINOV2_NAME, pretrained=True, trust_repo=True)
+    except Exception:
+        dino = torch.hub.load(DINOV2_REPO, DINOV2_NAME, pretrained=False, trust_repo=True)
+        dino.load_state_dict(torch.load(DINO_WEIGHTS, map_location="cpu", weights_only=True))
+    return dino.eval().to(device, torch.float16)
 
-    if any(k.startswith("model.") for k in state):  # SFT ran with real backbones
-        sub = {k[len("model."):]: v for k, v in state.items() if k.startswith("model.")}
-        clip.load_state_dict(sub, strict=False)
-    else:  # precomputed SFT: transfer the trained projection heads into the real towers
-        img_state = {k[len("image_proj."):]: v for k, v in state.items()
-                     if k.startswith("image_proj.")}
-        txt_state = {k[len("text_proj."):]: v for k, v in state.items()
-                     if k.startswith("text_proj.")}
-        if not img_state or not txt_state:
-            raise RuntimeError("precomputed SFT checkpoint is missing image_proj/text_proj weights")
-        clip.visual.proj.load_state_dict(img_state)
-        clip.transformer.proj.load_state_dict(txt_state)
-        with torch.no_grad():
-            clip.logit_scale.copy_(state["_logit_scale"].reshape(()))
-            if clip.logit_bias is not None and state.get("_logit_bias") is not None:
-                clip.logit_bias.copy_(state["_logit_bias"].reshape(()))
 
-    return clip.to(device).eval(), tokenizer
+def load_vlm(ckpt_path: str, device: torch.device) -> VLM:
+    """Build the VLM from a Lightning checkpoint of the new simplified SigLIP model."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    hp = dict(ckpt.get("hyper_parameters", {}))
+    in_dim = int(hp.get("in_dim", 1024))
+    embed_dim = int(hp.get("embed_dim", 512))
+    print(f"  hparams: in_dim={in_dim} embed_dim={embed_dim} mrl_dims={hp.get('mrl_dims')}")
+
+    clip_head = CLIP(in_dim=in_dim, embed_dim=embed_dim)
+    state = {k[len("model."):]: v for k, v in ckpt["state_dict"].items() if k.startswith("model.")}
+    missing, unexpected = clip_head.load_state_dict(state, strict=False)
+    if unexpected:
+        raise ValueError(f"unexpected keys in {ckpt_path}: {unexpected[:6]}")
+    if missing:
+        print(f"  WARNING: {len(missing)} missing keys, e.g. {missing[:6]}")
+    clip_head = clip_head.to(device).eval()
+    print(f"  loaded {len(state)} head tensors from {Path(ckpt_path).name}")
+
+    print("  loading frozen DINOv2-ViT-L/14 + Qwen3-Embedding-0.6B ...")
+    dino = load_dino_vitl14(device)
+    tokenizer = AutoTokenizer.from_pretrained(TEXT_MODEL_NAME)
+    text_model = AutoModel.from_pretrained(
+        TEXT_MODEL_NAME, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+    ).to(device).eval()
+
+    vlm = VLM(clip_head, dino, text_model, tokenizer, device)
+    print(f"  VLM ready | embed_dim={vlm.embed_dim} | dino={DINOV2_NAME} | text={TEXT_MODEL_NAME}")
+    return vlm
 
 
 # ==========================================
@@ -231,34 +318,16 @@ class ParquetSegDataset(Dataset):
 # Feature Extraction Helpers
 # ==========================================
 
-def get_dino_backbone(model: CLIP, device: torch.device):
-    """Loads precomputed DINOv2 backbone if required by checkpoint."""
-    if getattr(model.visual, "precomputed", False):
-        from model import DINOV2_REPO
-        try:
-            dino_backbone = torch.hub.load(DINOV2_REPO, model.visual.model_name, trust_repo=True)
-        except TypeError:
-            dino_backbone = torch.hub.load(DINOV2_REPO, model.visual.model_name)
-        return dino_backbone.eval().to(device)
-    return None
-
-
-def encode_images_in_batches(model: CLIP, dataloader: DataLoader, device: torch.device) -> Tuple[np.ndarray, List]:
-    """Computes normalized image embeddings."""
-    model.eval()
-    dino_backbone = get_dino_backbone(model, device)
+def encode_images_in_batches(vlm: VLM, dataloader: DataLoader, device: torch.device) -> Tuple[np.ndarray, list]:
+    """Computes normalised image (CLS) embeddings for a (image, target) dataloader."""
     all_embeddings, all_targets = [], []
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for images, targets in dataloader:
             images = images.to(device)
-            if dino_backbone is not None:
-                feats = dino_backbone.forward_features(images)
-                images = torch.cat([feats["x_norm_clstoken"].unsqueeze(1), feats["x_norm_patchtokens"]], dim=1)
-            embeddings = model.encode_image(images)
-            embeddings = F.normalize(embeddings, dim=-1)
-            all_embeddings.append(embeddings.cpu().numpy())
-            
+            embeddings = vlm.encode_image(images)          # (B, D), already L2-normalised
+            all_embeddings.append(embeddings.float().cpu().numpy())
+
             if isinstance(targets, torch.Tensor):
                 all_targets.append(targets.numpy())
             else:
@@ -270,63 +339,32 @@ def encode_images_in_batches(model: CLIP, dataloader: DataLoader, device: torch.
     return np.concatenate(all_embeddings, axis=0), all_targets
 
 
-def encode_prompts(model: CLIP, tokenizer, prompts: List[str], device: torch.device, batch_size: int = 128) -> np.ndarray:
-    """Computes normalized text embeddings for a list of prompt strings."""
-    model.eval()
-    all_embeddings = []
-
-    with torch.no_grad():
-        for i in range(0, len(prompts), batch_size):
-            batch_prompts = prompts[i:i + batch_size]
-            enc = tokenizer(
-                batch_prompts,
-                padding=True,
-                truncation=True,
-                max_length=model.transformer.context_length,
-                return_tensors="pt",
-            )
-            tokens = {k: v.to(device) for k, v in enc.items() if k in ("input_ids", "attention_mask")}
-            embeddings = model.encode_text(tokens)
-            embeddings = F.normalize(embeddings, dim=-1)
-            all_embeddings.append(embeddings.cpu().numpy())
-
-    return np.concatenate(all_embeddings, axis=0)
+def encode_prompts(vlm: VLM, prompts: List[str], device: torch.device, batch_size: int = 256) -> np.ndarray:
+    """Computes normalised text embeddings for a list of prompt strings."""
+    return vlm.encode_text(prompts, batch_size=batch_size).float().cpu().numpy()
 
 
-def encode_seg_in_batches(model: CLIP, tokenizer, dataloader: DataLoader, device: torch.device,
+def encode_seg_in_batches(vlm: VLM, dataloader: DataLoader, device: torch.device,
                           dims: List[int]) -> Tuple[Dict[int, np.ndarray], np.ndarray, List[str], np.ndarray]:
     """Per-patch cosine similarity between image patch tokens and the prompt, for each dim.
 
     Returns ``sims`` (dim -> (N, P) array of patch similarities), the (N, S, S) masks,
     the captions and the negative flags.
     """
-    model.eval()
-    dino_backbone = get_dino_backbone(model, device)
     all_sims = {dim: [] for dim in dims}
     all_masks, all_captions, all_negatives = [], [], []
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for images, masks, captions, negatives in dataloader:
             images = images.to(device)
-            if dino_backbone is not None:
-                feats = dino_backbone.forward_features(images)
-                images = torch.cat([feats["x_norm_clstoken"].unsqueeze(1), feats["x_norm_patchtokens"]], dim=1)
-            _, patches = model.encode_image(images, return_patches=True)
+            _, patches = vlm.encode_image(images, return_patches=True)   # (B, P, D), normalised
 
-            enc = tokenizer(
-                captions,
-                padding=True,
-                truncation=True,
-                max_length=model.transformer.context_length,
-                return_tensors="pt",
-            )
-            tokens = {k: v.to(device) for k, v in enc.items() if k in ("input_ids", "attention_mask")}
-            text = model.encode_text(tokens)
+            text = vlm.encode_text(list(captions))                        # (B, D), normalised
 
             for dim in dims:
                 p = F.normalize(patches[..., :dim], dim=-1)
                 t = F.normalize(text[..., :dim], dim=-1)
-                all_sims[dim].append((p * t.unsqueeze(1)).sum(-1).cpu().numpy())
+                all_sims[dim].append((p * t.unsqueeze(1)).sum(-1).float().cpu().numpy())
 
             all_masks.append(masks.numpy() if isinstance(masks, torch.Tensor) else np.stack(masks))
             all_captions.extend(captions)
@@ -350,7 +388,7 @@ def compute_retrieval_metrics(sim_matrix: np.ndarray, is_1to1: bool = False, img
     for i in range(n_text):
         ranks = np.argsort(-sim_matrix[i, :])
         matched = (ranks == i) if is_1to1 else (img_labels[ranks] == i)
-        
+
         hit_ranks = np.where(matched)[0]
         if len(hit_ranks) > 0:
             first_hit = hit_ranks[0]
@@ -387,7 +425,7 @@ def compute_retrieval_metrics(sim_matrix: np.ndarray, is_1to1: bool = False, img
 
 
 def compute_classification_accuracy(sim_matrix: np.ndarray, img_labels: np.ndarray) -> Dict[str, float]:
-    logits = sim_matrix.T  
+    logits = sim_matrix.T
     probs = F.softmax(torch.tensor(logits), dim=-1).numpy()
 
     top1_correct = 0
@@ -502,34 +540,34 @@ def evaluate_mrl_metrics(txt_emb_full: np.ndarray, img_emb_full: np.ndarray, mrl
     for dim in mrl_dims:
         if dim > max_dim:
             continue
-        
+
         txt_sub = txt_emb_full[:, :dim]
         img_sub = img_emb_full[:, :dim]
-        
+
         txt_sub = txt_sub / np.linalg.norm(txt_sub, axis=-1, keepdims=True)
         img_sub = img_sub / np.linalg.norm(img_sub, axis=-1, keepdims=True)
-        
+
         sim_matrix = txt_sub @ img_sub.T
         retrieval_metrics = compute_retrieval_metrics(sim_matrix, is_1to1=is_1to1, img_labels=img_labels)
-        
+
         dim_res = {**retrieval_metrics}
         if evaluate_cls and img_labels is not None:
             cls_metrics = compute_classification_accuracy(sim_matrix, img_labels)
             dim_res.update(cls_metrics)
-            
+
         mrl_results[dim] = dim_res
 
     return mrl_results
 
 
-def evaluate_image_class(model: CLIP, tokenizer, dataset_dir: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
+def evaluate_image_class(vlm: VLM, dataset_dir: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
     dataset = ImageFolderFlat(str(dataset_dir), image_size=image_size)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
-    img_emb, img_labels = encode_images_in_batches(model, loader, device)
+    img_emb, img_labels = encode_images_in_batches(vlm, loader, device)
 
     prompts = [f"{cls.replace('_', ' ')}" for cls in dataset.class_names]
-    txt_emb = encode_prompts(model, tokenizer, prompts, device)
+    txt_emb = encode_prompts(vlm, prompts, device)
 
     sim_matrix_full = txt_emb @ img_emb.T
     retrieval_metrics_full = compute_retrieval_metrics(sim_matrix_full, is_1to1=False, img_labels=img_labels)
@@ -546,12 +584,12 @@ def evaluate_image_class(model: CLIP, tokenizer, dataset_dir: Path, device: torc
     }
 
 
-def evaluate_image_cap(model: CLIP, tokenizer, parquet_path: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
+def evaluate_image_cap(vlm: VLM, parquet_path: Path, device: torch.device, batch_size: int, image_size: int, mrl_dims: List[int]) -> Dict:
     dataset = ParquetCaptionDataset(str(parquet_path), image_size=image_size)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
-    img_emb, captions = encode_images_in_batches(model, loader, device)
-    txt_emb = encode_prompts(model, tokenizer, captions, device)
+    img_emb, captions = encode_images_in_batches(vlm, loader, device)
+    txt_emb = encode_prompts(vlm, list(captions), device)
 
     sim_matrix_full = txt_emb @ img_emb.T
     retrieval_metrics_full = compute_retrieval_metrics(sim_matrix_full, is_1to1=True)
@@ -566,24 +604,17 @@ def evaluate_image_cap(model: CLIP, tokenizer, parquet_path: Path, device: torch
     }
 
 
-def evaluate_image_seg(model: CLIP, tokenizer, parquet_path: Path, device: torch.device,
+def evaluate_image_seg(vlm: VLM, parquet_path: Path, device: torch.device,
                        batch_size: int, image_size: int, mrl_dims: List[int],
                        percentiles: List[int]) -> Dict:
     dataset = ParquetSegDataset(str(parquet_path), image_size=image_size)
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
 
-    # probe the full embedding dimension with a single text forward pass
-    with torch.no_grad():
-        enc = tokenizer(
-            ["dimension probe"], padding=True, truncation=True,
-            max_length=model.transformer.context_length, return_tensors="pt",
-        )
-        toks = {k: v.to(device) for k, v in enc.items() if k in ("input_ids", "attention_mask")}
-        full_dim = int(model.encode_text(toks).shape[-1])
-
+    # the full embedding dimension is known directly from the trained head
+    full_dim = int(vlm.embed_dim)
     dims = sorted({full_dim} | {int(d) for d in mrl_dims if int(d) <= full_dim})
 
-    sims, masks, captions, negatives = encode_seg_in_batches(model, tokenizer, loader, device, dims)
+    sims, masks, captions, negatives = encode_seg_in_batches(vlm, loader, device, dims)
 
     full_metrics = compute_seg_metrics(sims[full_dim], masks, negatives, percentiles, image_size)
     mrl_metrics = {
@@ -962,8 +993,8 @@ def generate_html_report(
 # ==========================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate CLIP checkpoint on class, caption and segmentation evaluation suites with MRL support.")
-    parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file")
+    parser = argparse.ArgumentParser(description="Evaluate the simplified SigLIP checkpoint on class, caption and segmentation evaluation suites with MRL support.")
+    parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file (new simplified SigLIP)")
     parser.add_argument("--output", type=str, default=None, help="Output HTML path")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--image_size", type=int, default=224)
@@ -980,26 +1011,7 @@ def main():
 
     print(f"Loading checkpoint: {args.ckpt_path}")
     print(f"Evaluating MRL dimensions: {args.mrl_dims}")
-    ckpt = torch.load(args.ckpt_path, map_location=device, weights_only=False)
-
-    if is_sft_checkpoint(ckpt):
-        model, tokenizer = load_sft_clip(ckpt, device)
-    elif "hyper_parameters" in ckpt:
-        for hp_key in ["eval_downstream", "air_temp_data_path", "election_data_path", "_instantiator"]:
-            ckpt['hyper_parameters'].pop(hp_key, None)
-
-        model_hp = dict(ckpt["hyper_parameters"])
-        model_hp["load_text_backbone"] = True  
-        lightning_model = CLIPLightningModule(**model_hp).to(device)
-        lightning_model.load_state_dict(ckpt["state_dict"])
-        lightning_model.eval()
-        model = lightning_model.model
-        tokenizer = lightning_model.tokenizer
-    else:
-        model = build_model(ckpt["state_dict"]).to(device)
-        tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-Embedding-0.6B", padding_side="left")
-
-    model.eval()
+    vlm = load_vlm(args.ckpt_path, device)
 
     benchmark_root = Path(BENCHMARK_ROOT)
     class_dir = benchmark_root / "image-class"
@@ -1015,7 +1027,7 @@ def main():
         for ds in sorted([d for d in class_dir.iterdir() if d.is_dir()]):
             print(f"\n[Image-Class] Evaluating {ds.name}...", end=" ", flush=True)
             t0 = time.time()
-            res = evaluate_image_class(model, tokenizer, ds, device, args.batch_size, args.image_size, args.mrl_dims)
+            res = evaluate_image_class(vlm, ds, device, args.batch_size, args.image_size, args.mrl_dims)
             print(f"done ({time.time()-t0:.1f}s) | Acc@1: {res['Acc@1']*100:.2f}% | T2I R@1: {res['T2I_R@1']*100:.2f}%")
             for dim, mrl_res in res["mrl_metrics"].items():
                 print(f"   -> MRL Dim {dim}: Acc@1: {mrl_res.get('Acc@1', 0)*100:.2f}% | T2I R@1: {mrl_res['T2I_R@1']*100:.2f}%")
@@ -1028,7 +1040,7 @@ def main():
             ds_name = p_file.stem
             print(f"\n[Image-Cap] Evaluating {ds_name}...", end=" ", flush=True)
             t0 = time.time()
-            res = evaluate_image_cap(model, tokenizer, p_file, device, args.batch_size, args.image_size, args.mrl_dims)
+            res = evaluate_image_cap(vlm, p_file, device, args.batch_size, args.image_size, args.mrl_dims)
             print(f"done ({time.time()-t0:.1f}s) | T2I R@1: {res['T2I_R@1']*100:.2f}%")
             for dim, mrl_res in res["mrl_metrics"].items():
                 print(f"   -> MRL Dim {dim}: T2I R@1: {mrl_res['T2I_R@1']*100:.2f}%")
@@ -1041,7 +1053,7 @@ def main():
             ds_name = p_file.stem
             print(f"\n[Image-Seg] Evaluating {ds_name}...", end=" ", flush=True)
             t0 = time.time()
-            res = evaluate_image_seg(model, tokenizer, p_file, device, args.batch_size,
+            res = evaluate_image_seg(vlm, p_file, device, args.batch_size,
                                      args.image_size, args.mrl_dims, args.seg_percentiles)
             print(f"done ({time.time()-t0:.1f}s) | mIoU@best: {res.get('mIoU', 0)*100:.2f}% "
                   f"(threshold: {res.get('best_threshold', '-')})")

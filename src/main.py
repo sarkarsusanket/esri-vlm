@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import lightning.pytorch as pl
 import torch
@@ -41,6 +41,7 @@ class CLIPLightningModule(pl.LightningModule):
         self,
         in_dim: int = 1024,
         embed_dim: int = 1024,
+        mrl_dims: Optional[List[int]] = None,  # Matryoshka prefix dims; full dim is always included
         w_global: float = 1.0,
         w_region: float = 1.0,
         w_cf: float = 1.0,
@@ -58,23 +59,45 @@ class CLIPLightningModule(pl.LightningModule):
         self.w_cf = w_cf
         self.cf_margin = cf_margin
 
+    # ------------------------------------------------------------- Matryoshka (MRL)
+    def _mrl_dims(self, D: int) -> List[int]:
+        """Prefix dims to train on: the configured MRL dims (that are < D) plus the full dim D."""
+        extra = [int(d) for d in (self.hparams.mrl_dims or []) if 0 < int(d) < D]
+        return sorted(set(extra) | {D})
+
+    @staticmethod
+    def _cut(x: torch.Tensor, d: int) -> torch.Tensor:
+        """Truncate an L2-normalised vector to its first ``d`` dims and re-normalise."""
+        return x if d >= x.shape[-1] else F.normalize(x[..., :d], dim=-1)
+
+    def _mrl(self, fn, dims: List[int]):
+        """Evaluate ``fn(d)`` at each prefix dim and average (keeps objective scale stable)."""
+        return sum(fn(d) for d in dims) / len(dims)
+
     # ------------------------------------------------------------------ forward
     def _step(self, batch: dict, prefix: str):
-        dino = batch["dino"].to(self.device, non_blocking=True)  # (B, 257, 1024)
+        # embeddings arrive as fp16 (halves worker memory + H2D bandwidth); upcast on the GPU
+        dino = batch["dino"].to(self.device, non_blocking=True).float()      # (B, 257, in_dim)
         B = dino.shape[0]
-        cls, patches = self.model.encode_image(dino)             # (B, D), (B, 256, D)
-        summary_e = self.model.encode_text(batch["summary"].to(self.device, non_blocking=True))
+        cls, patches = self.model.encode_image(dino)                         # (B, D), (B, 256, D)
+        summary_e = self.model.encode_text(batch["summary"].to(self.device, non_blocking=True).float())
 
-        # 1) global: image CLS <-> summary (in-batch SigLIP)
-        loss_global = multi_positive_siglip(
-            self.model.logits(cls, summary_e),
-            torch.eye(B, dtype=torch.bool, device=self.device),
+        # Matryoshka: train each objective on the full dim AND the configured prefix dims
+        D = cls.shape[-1]
+        dims = self._mrl_dims(D)
+        eye = torch.eye(B, dtype=torch.bool, device=self.device)
+
+        # 1) global: image CLS <-> summary (in-batch SigLIP), averaged over MRL dims
+        loss_global = self._mrl(
+            lambda d: multi_positive_siglip(
+                self.model.logits(self._cut(cls, d), self._cut(summary_e, d)), eye),
+            dims,
         )
 
         # 2) region: coverage-weighted mean of masked patches <-> keyword (multi-positive SigLIP)
         loss_region = _zero(loss_global)
         if "kw_emb" in batch:
-            kw_e = self.model.encode_text(batch["kw_emb"].to(self.device, non_blocking=True))
+            kw_e = self.model.encode_text(batch["kw_emb"].to(self.device, non_blocking=True).float())
             cov = batch["region_cov"].to(self.device, non_blocking=True).flatten(1)  # (N, 256)
             w = cov / cov.sum(dim=1, keepdim=True).clamp_min(1e-6)
             region_e = F.normalize(
@@ -83,18 +106,26 @@ class CLIPLightningModule(pl.LightningModule):
             )  # (N, D)
             pos_r = F.one_hot(batch["region_kw"].to(self.device, non_blocking=True),
                               num_classes=kw_e.shape[0]).to(torch.bool)
-            loss_region = multi_positive_siglip(self.model.logits(region_e, kw_e), pos_r)
+            loss_region = self._mrl(
+                lambda d: multi_positive_siglip(
+                    self.model.logits(self._cut(region_e, d), self._cut(kw_e, d)), pos_r),
+                dims,
+            )
             self.log(f"{prefix}/n_regions", float(batch["region_img"].shape[0]),
                      prog_bar=False, on_step=True, on_epoch=False, sync_dist=False)
 
-        # 3) counterfactual: whole dense paragraph vs whole counterfactual paragraph (hinge margin)
+        # 3) counterfactual: whole dense (pos) vs whole counterfactual (neg) paragraph (hinge margin)
         valid_cf = batch["dense_valid"] & batch["cf_valid"]
         loss_cf = _zero(loss_global)
         if bool(valid_cf.any()):
-            dense_e = self.model.encode_text(batch["dense"].to(self.device, non_blocking=True))
-            cf_e = self.model.encode_text(batch["cf"].to(self.device, non_blocking=True))
-            loss_cf = counterfactual_margin(cls, dense_e, cf_e, self.cf_margin,
-                                            valid_cf.to(self.device, non_blocking=True))
+            dense_e = self.model.encode_text(batch["dense"].to(self.device, non_blocking=True).float())
+            cf_e = self.model.encode_text(batch["cf"].to(self.device, non_blocking=True).float())
+            valid = valid_cf.to(self.device, non_blocking=True)
+            loss_cf = self._mrl(
+                lambda d: counterfactual_margin(
+                    self._cut(cls, d), self._cut(dense_e, d), self._cut(cf_e, d), self.cf_margin, valid),
+                dims,
+            )
 
         loss = self.w_global * loss_global + self.w_region * loss_region + self.w_cf * loss_cf
         self.log(f"{prefix}/loss", loss, batch_size=B, prog_bar=True, on_step=True, on_epoch=True, sync_dist=True)
@@ -198,7 +229,9 @@ def cli_main(default_config_filename: str) -> None:
 
     config = dict(cli.config)
     use_wandb = bool(config.get("use_wandb", False))
-    if use_wandb:
+    # wandb only on global rank 0: initializing it on every DDP rank (stdout redirect +
+    # wandb-core process per rank) deadlocks the run after the first collective
+    if use_wandb and cli.trainer.is_global_zero:
         from lightning.pytorch.loggers import WandbLogger
         tags = config.get("wandb_tags")
         tags = [t.strip() for t in tags.split(",") if t.strip()] if isinstance(tags, str) and tags else None
@@ -217,11 +250,8 @@ def cli_main(default_config_filename: str) -> None:
         hparams["trainer/precision"] = str(cli.trainer.precision)
         wandb_logger.log_hyperparams(hparams)
         print(f"[wandb] tracking as {run_name!r} in project {config.get('wandb_project')!r}")
-    elif cli.trainer.logger is not None:
-        try:
-            cli.trainer.logger.log_hyperparams(cli.datamodule.hparams)
-        except Exception:
-            pass
+    elif use_wandb:
+        print(f"[wandb] non-rank-0: skipping wandb init (rank 0 owns the run)")
 
     cli.trainer.callbacks.append(
         ModelCheckpoint(filename="ep{epoch:02d}-step{step:06d}", save_last=True))
