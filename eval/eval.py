@@ -26,8 +26,8 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from transformers import AutoTokenizer
 
-sys.path.append(rf"/home/susanket/esri-vlm/src")
-sys.path.append(rf"/home/susanket/esri-vlm")
+sys.path.append(rf"/home/ssarkar/esri-vlm/src")
+sys.path.append(rf"/home/ssarkar/esri-vlm")
 from model import CLIP, build_model
 from main import CLIPLightningModule
 from sft.loader import load_pretrained_clip
@@ -35,7 +35,7 @@ from sft.loader import load_pretrained_clip
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
-BENCHMARK_ROOT = rf"/data/susanket/vlm/eval"
+BENCHMARK_ROOT = rf"/data/ssarkar/vlm/eval"
 
 
 

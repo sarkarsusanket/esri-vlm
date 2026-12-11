@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "7")
 
 from collections import OrderedDict
 from typing import Dict, Tuple, Union, Optional

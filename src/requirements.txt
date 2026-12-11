@@ -8,3 +8,4 @@ jsonargparse[signatures]
 fastparquet
 pillow
 numpy
+wandb

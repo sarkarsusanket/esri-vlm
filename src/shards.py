@@ -103,7 +103,8 @@ class ShardIndex:
     def __init__(self, root: str, image_col: str = "image_bytes", use_masks: bool = False,
                  mask_subdir: str = "masks", row_group_cache: int = 4,
                  precomputed: bool = False, verbose: bool = True, cls_only: bool = False,
-                 precomputed_text: bool = False):
+                 precomputed_text: bool = False,
+                 shard_names: Optional[List[str]] = None):
         if cls_only and not precomputed:
             raise ValueError("cls_only=True requires precomputed=True")
         if cls_only and use_masks:
@@ -126,6 +127,16 @@ class ShardIndex:
         image_files = sorted(self.root.glob("image-*.parquet"))
         if not image_files:
             raise FileNotFoundError(f"no image-*.parquet found in {self.root}")
+
+        # optional: restrict to a subset of shards (e.g. ["14"] -> only image-14/caption-14).
+        # Accept bare names ("14") or prefixed ("caption-14" / "image-14"); None/[] = all shards.
+        if shard_names:
+            wanted = {str(n).removeprefix("image-").removeprefix("caption-") for n in shard_names}
+            image_files = [p for p in image_files
+                           if p.stem[len("image-"):] in wanted]
+            if not image_files:
+                raise FileNotFoundError(
+                    f"shard_names={list(shard_names)} matched no image-*.parquet in {self.root}")
 
         n_missing_img = n_empty = n_masked = n_missing_emb = n_missing_txt_emb = 0
         for p in image_files:

@@ -1,0 +1,88 @@
+# ============================================================================
+# sft-s1 — SIMPLE fine-tune of the pretrained CLIP on caption-14 ONLY.
+#
+#   One loss:  SigLIP contrastive over the summary caption <-> image CLS (w_global).
+#   One shard: caption-14 (81,674 rows) — NOT the other 14 shards in the dir.
+#   Sampling:  data.sample_fraction randomly samples that fraction of the train split.
+#   Short:     ~10 epochs, warm-started from a pretrained checkpoint so the MLP
+#              keeps what it already learned (low LR, fresh optimizer).
+#
+#     cd /home/ssarkar/esri-vlm
+#     python sft-s1/train.py                                  # all of caption-14
+#     python sft-s1/train.py --data.sample_fraction=0.1       # 10% of caption-14
+#     python sft-s1/train.py --init_ckpt_path=/path/to/ckpt.ckpt
+# ============================================================================
+use_wandb: false           # set true (or pass --use_wandb) to log to W&B; losses still go to metrics.csv
+wandb_project: "esri-vlm"
+wandb_entity: null
+wandb_tags:  "sft-s1,caption14,global,siglip,fine-tune"
+wandb_offline: false
+wandb_every_n_steps: 100
+
+# ---- checkpoints
+ckpt_path: null    # exact resume (weights + optimizer + scheduler + epoch/step)
+# warm start: load ONLY the model weights (the pretrained MLP), fresh optimizer/scheduler.
+# This is what makes the MLP "remember" its pretrained weights while it lightly adapts.
+init_ckpt_path: "/home/ssarkar/esri-vlm/esri-vlm/cofvypw1/checkpoints/epoch=49-step=198100.ckpt"
+
+model:
+  # ---- towers: precomputed embs (no backbones loaded) -> only the MLP head trains
+  text_model_name: "Qwen/Qwen3-Embedding-0.6B"
+  image_model_name: "dinov2_vits14"
+  text_pooling: "last_eos"
+  freeze_text_tower: true
+  freeze_image_tower: true
+  precomputed_image: true      # image-14/*.npy (DINOv2 embs)
+  precomputed_text: true       # caption-14/summary/*.npy (Qwen EOS embs)
+  # ---- projected space: MUST match the pretrained checkpoint (256-d, MLP head)
+  embed_dim: 256
+  projection_type: mlp
+  projection_dropout: 0.0
+  image_resolution: 224
+  vision_patch_size: 14
+  context_length: 256
+  tokenizer_name: "Qwen/Qwen3-Embedding-0.6B"
+  # ---- training (light fine-tune -> low LR so the MLP keeps its pretrained weights)
+  learning_rate: 1e-4
+  weight_decay: 0.1
+  warmup_steps: 20
+  # ---- THE ONE loss we train: SigLIP contrastive, summary caption <-> image CLS
+  loss_type: siglip
+  use_mrl: false
+  use_masks: false
+  use_hard_negatives: false
+  use_keywords: false
+  w_global: 1.0                # the only enabled loss (summary caption <-> image)
+  w_translated: 0.0
+  w_translated_consistency: 0.0
+  w_dense: 0.0
+  w_dense_cap: 0.0
+  w_dense_cap_cf: 0.0
+  w_region: 0.0
+  w_counter: 0.0
+  w_threshold: 0.0
+  w_uniform: 0.0
+  w_silhouette: 0.0
+  w_relational: 0.0
+  text_cache_size: 50000
+
+data:
+  data_dir: "/data/ssarkar/vlm/datav1"
+  image_col: "file_name"
+  batch_size: 1024
+  num_workers: 30
+  val_fraction: 0.1            # val is always the full val split (not sampled)
+  split_seed: 0
+  # ---- restrict to the caption-14 shard only (None/[] would use all 15 shards)
+  shard_names: ["14"]
+  # ---- THE KNOB: train on this fraction of the caption-14 train split (1.0 = every row).
+  #     Drawn once per run (sample_seed); validation always uses the full val split.
+  sample_fraction: 1.0
+  sample_seed: 0
+
+trainer:
+  accelerator: auto
+  devices: auto
+  max_epochs: 10
+  precision: bf16-mixed
+  accumulate_grad_batches: 1

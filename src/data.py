@@ -1,5 +1,5 @@
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "1,2")
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "7")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")  # tokenizing happens inside dataloader workers
 
 import bisect
@@ -404,6 +404,14 @@ class CLIPDataModule(pl.LightningDataModule):
         num_workers: int = 4,
         val_fraction: float = 0.1,
         split_seed: int = 0,
+        # train on a random subset of the train split (1.0 = every row). The subset is drawn
+        # once per run with `sample_seed`, so every epoch sees the same sampled rows; lower it
+        # (e.g. 0.1) to train on only 10% of the data. Val is always the full val split.
+        sample_fraction: float = 1.0,
+        sample_seed: int = 0,
+        # restrict training to specific shards (e.g. ["14"] -> only image-14/caption-14);
+        # None/[] = every image-*.parquet shard in data_dir. Accepts "14" or "caption-14".
+        shard_names: Optional[List[str]] = None,
         # linked from the model section in main.py (do not set them under `data:`)
         image_resolution: int = 224,
         patch_size: int = 32,
@@ -463,11 +471,19 @@ class CLIPDataModule(pl.LightningDataModule):
                                 precomputed=h.precomputed_image,
                                 # only the CLS token is used unless the region loss needs patches
                                 cls_only=h.precomputed_image and not h.use_masks,
-                                precomputed_text=h.precomputed_text)
+                                precomputed_text=h.precomputed_text,
+                                shard_names=list(h.shard_names) if h.shard_names else None)
 
         perm = np.random.RandomState(h.split_seed).permutation(len(self.index))
         n_val = int(len(perm) * h.val_fraction)
         val_idx, train_idx = np.sort(perm[:n_val]), np.sort(perm[n_val:])
+
+        # Optional knob: train on a random subset of the train split (val is left untouched).
+        if h.sample_fraction < 1.0:
+            n_train = max(1, int(len(train_idx) * h.sample_fraction))
+            sel = np.random.RandomState(h.sample_seed).choice(len(train_idx), size=n_train,
+                                                              replace=False)
+            train_idx = np.sort(train_idx[sel])
 
         def cfg(train: bool) -> SampleConfig:
             return SampleConfig(

@@ -1,5 +1,8 @@
 import os
-os.environ['CUDA_VISIBLE_DEVICES'] = "1,2"
+os.environ['CUDA_VISIBLE_DEVICES'] = "7"
+# NCCL 2.30.x on this driver/fabric setup cannot bind NVLink SHARP (NVLS) multicast
+# memory ("Failed to bind NVLS ... CUDA error 401"); fall back to regular P2P/SHM rings
+os.environ.setdefault('NCCL_NVLS_ENABLE', '0')
 
 import csv
 import math
@@ -841,7 +844,10 @@ def cli_main(default_config_filename="./configs/default.yaml"):
 
 
 if __name__ == "__main__":
-    config_fn = rf"/home/susanket/esri-vlm/src/config.yaml"
+    # config lives next to this script (src/config.yaml); resolve it from __file__ so the
+    # entry point works from any checkout/user instead of a hardcoded home directory
+    _cfg = Path(__file__).resolve().parent / "config.yaml"
+    config_fn = str(_cfg) if _cfg.is_file() else "./configs/default.yaml"
 
     if torch.cuda.is_available() and torch.cuda.get_device_name(device=0) == "NVIDIA A100 80GB PCIe":
         torch.set_float32_matmul_precision("highest")
