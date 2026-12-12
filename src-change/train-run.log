@@ -1,0 +1,633 @@
+Seed set to 0
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (cuda), used: True
+TPU available: False, using: 0 TPU cores
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/trainer/connectors/logger_connector/logger_connector.py:76: Starting from v1.9.0, `tensorboardX` has been removed as a dependency of the `lightning.pytorch` package, due to potential conflicts with other packages in the ML ecosystem. For this reason, `logger=True` will use `CSVLogger` as the default logger, unless the `tensorboard` or `tensorboardX` packages are found. Please `pip install lightning[extra]` or one of them to enable TensorBoard support by default
+💡 Tip: For seamless cloud logging and experiment tracking, try installing [litlogger](https://pypi.org/project/litlogger/) to enable LitLogger, which logs metrics and artifacts automatically to the Lightning Experiments platform.
+`Trainer(val_check_interval=1.0)` was configured so validation will run at the end of the training epoch..
+wandb: WARNING The anonymous setting has no effect and will be removed in a future version.
+wandb: [wandb.login()] Loaded credentials for https://api.forge.coreweave.com from /home/ssarkar/.netrc.
+wandb: Currently logged in as: susanketsarkar14836 (susanketsarkar14836-esri) to https://api.forge.coreweave.com. Use `wandb login --relogin` to force relogin
+wandb: Tracking run with wandb version 0.31.0
+wandb: Run data is saved locally in /home/ssarkar/esri-vlm/src-change/wandb/run-20261211_065238-tea1krgh
+wandb: Run `wandb offline` to turn off syncing.
+wandb: Syncing run change-st-2026-12-11_06:52:37
+wandb: ⭐️ View project at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change
+wandb: 🚀 View run at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change/runs/tea1krgh
+💡 Tip: For seamless cloud uploads and versioning, try installing [litmodels](https://pypi.org/project/litmodels/) to enable LitModelCheckpoint, which syncs automatically with the Lightning model registry.
+Initializing distributed: GLOBAL_RANK: 0, MEMBER: 1/2
+[rank: 1] Seed set to 0
+Initializing distributed: GLOBAL_RANK: 1, MEMBER: 2/2
+----------------------------------------------------------------------------------------------------
+distributed_backend=nccl
+All distributed processes registered. Starting with 2 processes
+----------------------------------------------------------------------------------------------------
+
+LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [2,4]
+LOCAL_RANK: 1 - CUDA_VISIBLE_DEVICES: [2,4]
+Loading `train_dataloader` to estimate number of stepping batches.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] tracking as 'change-st-2026-12-11_06:52:37' in project 'esri-vlm-change'
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] non-rank-0: skipping wandb init (rank 0 owns the run)
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/model_summary/model_summary.py:242: Precision bf16-mixed is not supported by the model summary.  Estimated model size in MB will not be accurate. Using 32 bits instead.
+┏━━━┳━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━┳━━━━━━━┓
+┃   ┃ Name  ┃ Type       ┃ Params ┃ Mode  ┃ FLOPs ┃
+┡━━━╇━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━╇━━━━━━━┩
+│ 0 │ model │ ChangeCLIP │ 26.4 M │ train │     0 │
+└───┴───────┴────────────┴────────┴───────┴───────┘
+Trainable params: 12.6 M                                                        
+Non-trainable params: 13.8 M                                                    
+Total params: 26.4 M                                                            
+Total estimated model params size (MB): 105.556                                 
+Modules in train mode: 78                                                       
+Modules in eval mode: 0                                                         
+Total FLOPs: 0                                                                  
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+usage: main.py [-c CONFIG] [--seed_everything SEED_EVERYTHING]
+               [--trainer CONFIG] [--trainer.accelerator ACCELERATOR]
+               [--trainer.strategy STRATEGY] [--trainer.devices DEVICES]
+               [--trainer.num_nodes NUM_NODES] [--trainer.precision PRECISION]
+               [--trainer.logger LOGGER] [--trainer.callbacks CALLBACKS]
+               [--trainer.fast_dev_run FAST_DEV_RUN]
+               [--trainer.max_epochs MAX_EPOCHS]
+               [--trainer.min_epochs MIN_EPOCHS]
+               [--trainer.max_steps MAX_STEPS] [--trainer.min_steps MIN_STEPS]
+               [--trainer.max_time MAX_TIME]
+               [--trainer.limit_train_batches LIMIT_TRAIN_BATCHES]
+               [--trainer.limit_val_batches LIMIT_VAL_BATCHES]
+               [--trainer.limit_test_batches LIMIT_TEST_BATCHES]
+               [--trainer.limit_predict_batches LIMIT_PREDICT_BATCHES]
+               [--trainer.overfit_batches OVERFIT_BATCHES]
+               [--trainer.val_check_interval VAL_CHECK_INTERVAL]
+               [--trainer.check_val_every_n_epoch CHECK_VAL_EVERY_N_EPOCH]
+               [--trainer.num_sanity_val_steps NUM_SANITY_VAL_STEPS]
+               [--trainer.log_every_n_steps LOG_EVERY_N_STEPS]
+               [--trainer.enable_checkpointing {true,false,null}]
+               [--trainer.enable_progress_bar {true,false,null}]
+               [--trainer.enable_model_summary {true,false,null}]
+               [--trainer.accumulate_grad_batches ACCUMULATE_GRAD_BATCHES]
+               [--trainer.gradient_clip_val GRADIENT_CLIP_VAL]
+               [--trainer.gradient_clip_algorithm GRADIENT_CLIP_ALGORITHM]
+               [--trainer.deterministic DETERMINISTIC]
+               [--trainer.benchmark {true,false,null}]
+               [--trainer.inference_mode {true,false}]
+               [--trainer.use_distributed_sampler {true,false}]
+               [--trainer.profiler PROFILER]
+               [--trainer.detect_anomaly {true,false}]
+               [--trainer.barebones {true,false}] [--trainer.plugins PLUGINS]
+               [--trainer.sync_batchnorm {true,false}]
+               [--trainer.reload_dataloaders_every_n_epochs RELOAD_DATALOADERS_EVERY_N_EPOCHS]
+               [--trainer.default_root_dir DEFAULT_ROOT_DIR]
+               [--trainer.enable_autolog_hparams {true,false}]
+               [--trainer.model_registry MODEL_REGISTRY] [--model CONFIG]
+               --model.base_ckpt BASE_CKPT [--model.in_dim IN_DIM]
+               [--model.embed_dim EMBED_DIM] [--model.mrl_dims MRL_DIMS]
+               [--model.st_layers ST_LAYERS] [--model.st_heads ST_HEADS]
+               [--model.st_ff ST_FF] [--model.st_dropout ST_DROPOUT]
+               [--model.st_theta ST_THETA] [--model.freeze_base {true,false}]
+               [--model.lr LR] [--model.weight_decay WEIGHT_DECAY]
+               [--model.warmup_steps WARMUP_STEPS]
+               [--model.max_steps MAX_STEPS] [--data CONFIG]
+               --data.data_dir DATA_DIR --data.image_l_dir IMAGE_L_DIR
+               [--data.splits SPLITS] [--data.batch_size BATCH_SIZE]
+               [--data.num_workers NUM_WORKERS] [--ckpt_path CKPT_PATH]
+               [--use_wandb] [--wandb_project WANDB_PROJECT]
+               [--wandb_entity WANDB_ENTITY] [--wandb_tags WANDB_TAGS]
+               [--wandb_offline]
+               [--optimizer CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+               [--lr_scheduler CONFIG | CLASS_PATH_OR_NAME | .INIT_ARG_NAME VALUE]
+tip: For details of accepted options run: main.py --help
+error: Option 'wandb_id' is not accepted
+Seed set to 0
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (cuda), used: True
+TPU available: False, using: 0 TPU cores
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/trainer/connectors/logger_connector/logger_connector.py:76: Starting from v1.9.0, `tensorboardX` has been removed as a dependency of the `lightning.pytorch` package, due to potential conflicts with other packages in the ML ecosystem. For this reason, `logger=True` will use `CSVLogger` as the default logger, unless the `tensorboard` or `tensorboardX` packages are found. Please `pip install lightning[extra]` or one of them to enable TensorBoard support by default
+💡 Tip: For seamless cloud logging and experiment tracking, try installing [litlogger](https://pypi.org/project/litlogger/) to enable LitLogger, which logs metrics and artifacts automatically to the Lightning Experiments platform.
+`Trainer(val_check_interval=1.0)` was configured so validation will run at the end of the training epoch..
+wandb: WARNING The anonymous setting has no effect and will be removed in a future version.
+wandb: [wandb.login()] Loaded credentials for https://api.forge.coreweave.com from /home/ssarkar/.netrc.
+wandb: Currently logged in as: susanketsarkar14836 (susanketsarkar14836-esri) to https://api.forge.coreweave.com. Use `wandb login --relogin` to force relogin
+wandb: setting up run tea1krgh
+wandb: Tracking run with wandb version 0.31.0
+wandb: Run data is saved locally in /home/ssarkar/esri-vlm/src-change/wandb/run-20261211_075259-tea1krgh
+wandb: Run `wandb offline` to turn off syncing.
+wandb: Resuming run change-st-2026-12-11_07:52:58
+wandb: ⭐️ View project at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change
+wandb: 🚀 View run at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change/runs/tea1krgh
+💡 Tip: For seamless cloud uploads and versioning, try installing [litmodels](https://pypi.org/project/litmodels/) to enable LitModelCheckpoint, which syncs automatically with the Lightning model registry.
+Initializing distributed: GLOBAL_RANK: 0, MEMBER: 1/2
+[rank: 1] Seed set to 0
+Initializing distributed: GLOBAL_RANK: 1, MEMBER: 2/2
+----------------------------------------------------------------------------------------------------
+distributed_backend=nccl
+All distributed processes registered. Starting with 2 processes
+----------------------------------------------------------------------------------------------------
+
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/callbacks/model_checkpoint.py:881: Checkpoint directory /home/ssarkar/esri-vlm/src-change/esri-vlm-change/tea1krgh/checkpoints exists and is not empty.
+Restoring states from the checkpoint path at esri-vlm-change/tea1krgh/checkpoints/epoch=1-step=648.ckpt
+LOCAL_RANK: 1 - CUDA_VISIBLE_DEVICES: [2,4]
+LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [2,4]
+Loading `train_dataloader` to estimate number of stepping batches.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] tracking as 'change-st-2026-12-11_07:52:58' in project 'esri-vlm-change'
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] non-rank-0: skipping wandb init (rank 0 owns the run)
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/model_summary/model_summary.py:242: Precision bf16-mixed is not supported by the model summary.  Estimated model size in MB will not be accurate. Using 32 bits instead.
+┏━━━┳━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━┳━━━━━━━┓
+┃   ┃ Name  ┃ Type       ┃ Params ┃ Mode  ┃ FLOPs ┃
+┡━━━╇━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━╇━━━━━━━┩
+│ 0 │ model │ ChangeCLIP │ 26.4 M │ train │     0 │
+└───┴───────┴────────────┴────────┴───────┴───────┘
+Trainable params: 12.6 M                                                        
+Non-trainable params: 13.8 M                                                    
+Total params: 26.4 M                                                            
+Total estimated model params size (MB): 105.556                                 
+Modules in train mode: 78                                                       
+Modules in eval mode: 0                                                         
+Total FLOPs: 0                                                                  
+Restored all states from the checkpoint at esri-vlm-change/tea1krgh/checkpoints/epoch=1-step=648.ckpt
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+Seed set to 0
+Using bfloat16 Automatic Mixed Precision (AMP)
+GPU available: True (cuda), used: True
+TPU available: False, using: 0 TPU cores
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/trainer/connectors/logger_connector/logger_connector.py:76: Starting from v1.9.0, `tensorboardX` has been removed as a dependency of the `lightning.pytorch` package, due to potential conflicts with other packages in the ML ecosystem. For this reason, `logger=True` will use `CSVLogger` as the default logger, unless the `tensorboard` or `tensorboardX` packages are found. Please `pip install lightning[extra]` or one of them to enable TensorBoard support by default
+💡 Tip: For seamless cloud logging and experiment tracking, try installing [litlogger](https://pypi.org/project/litlogger/) to enable LitLogger, which logs metrics and artifacts automatically to the Lightning Experiments platform.
+`Trainer(val_check_interval=1.0)` was configured so validation will run at the end of the training epoch..
+wandb: WARNING The anonymous setting has no effect and will be removed in a future version.
+wandb: [wandb.login()] Loaded credentials for https://api.forge.coreweave.com from /home/ssarkar/.netrc.
+wandb: Currently logged in as: susanketsarkar14836 (susanketsarkar14836-esri) to https://api.forge.coreweave.com. Use `wandb login --relogin` to force relogin
+wandb: setting up run tea1krgh
+wandb: Tracking run with wandb version 0.31.0
+wandb: Run data is saved locally in /home/ssarkar/esri-vlm/src-change/wandb/run-20261211_081100-tea1krgh
+wandb: Run `wandb offline` to turn off syncing.
+wandb: Resuming run change-st-2026-12-11_08:10:59
+wandb: ⭐️ View project at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change
+wandb: 🚀 View run at https://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change/runs/tea1krgh
+💡 Tip: For seamless cloud uploads and versioning, try installing [litmodels](https://pypi.org/project/litmodels/) to enable LitModelCheckpoint, which syncs automatically with the Lightning model registry.
+Initializing distributed: GLOBAL_RANK: 0, MEMBER: 1/2
+[rank: 1] Seed set to 0
+Initializing distributed: GLOBAL_RANK: 1, MEMBER: 2/2
+----------------------------------------------------------------------------------------------------
+distributed_backend=nccl
+All distributed processes registered. Starting with 2 processes
+----------------------------------------------------------------------------------------------------
+
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/callbacks/model_checkpoint.py:881: Checkpoint directory /home/ssarkar/esri-vlm/src-change/esri-vlm-change/tea1krgh/checkpoints exists and is not empty.
+Restoring states from the checkpoint path at esri-vlm-change/tea1krgh/checkpoints/epoch=3-step=1296.ckpt
+LOCAL_RANK: 1 - CUDA_VISIBLE_DEVICES: [2,4]
+LOCAL_RANK: 0 - CUDA_VISIBLE_DEVICES: [2,4]
+Loading `train_dataloader` to estimate number of stepping batches.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/_pytree.py:21: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] tracking as 'change-st-2026-12-11_08:10:59' in project 'esri-vlm-change'
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+[checkpoint] loaded 35 base tensors from /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] base_ckpt=/home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+[model] freeze_base=True: 12.6M trainable / 26.4M total params (embed_dim=512, st_layers=4, st_heads=8, st_ff=2048)
+[wandb] non-rank-0: skipping wandb init (rank 0 owns the run)
+[ChangeIndex] splits: {train: 664,158, val: 82,014} (dim=1024, tokens=257, shard_size=131,072)
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/lightning/pytorch/utilities/model_summary/model_summary.py:242: Precision bf16-mixed is not supported by the model summary.  Estimated model size in MB will not be accurate. Using 32 bits instead.
+┏━━━┳━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━┳━━━━━━━┓
+┃   ┃ Name  ┃ Type       ┃ Params ┃ Mode  ┃ FLOPs ┃
+┡━━━╇━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━╇━━━━━━━┩
+│ 0 │ model │ ChangeCLIP │ 26.4 M │ train │     0 │
+└───┴───────┴────────────┴────────┴───────┴───────┘
+Trainable params: 12.6 M                                                        
+Non-trainable params: 13.8 M                                                    
+Total params: 26.4 M                                                            
+Total estimated model params size (MB): 105.556                                 
+Modules in train mode: 78                                                       
+Modules in eval mode: 0                                                         
+Total FLOPs: 0                                                                  
+Restored all states from the checkpoint at esri-vlm-change/tea1krgh/checkpoints/epoch=3-step=1296.ckpt
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+/data/ssarkar/miniconda3/lib/python3.14/site-packages/torch/autograd/graph.py:1113: UserWarning: The AccumulateGrad node's stream does not match the stream of the node that produced the incoming gradient. This may incur unnecessary synchronization and break CUDA graph capture if the AccumulateGrad node's stream is the default stream. This mismatch is caused by an AccumulateGrad node created prior to the current iteration being kept alive. This can happen if the autograd graph is still being kept alive by tensors such as the loss, or if you are using DDP, which will stash a reference to the node. To resolve the mismatch, delete all references to the autograd graph or ensure that DDP initialization is performed under the same stream as subsequent forwards. If the mismatch is intentional, you can use torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False) to suppress this warning. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/input_buffer.cpp:450.)
+  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+`Trainer.fit` stopped: `max_epochs=50` reached.
+Epoch 49/49 ━━━━━━━━━━━━━━━━ 324/324 0:02:54 •        2.03it/s v_num: krgh      
+                                     0:00:00                   train/loss_step: 
+                                                               2.508 lr: 0.000  
+                                                               val/loss_step:   
+                                                               5.564            
+                                                               val/loss_epoch:  
+                                                               6.556            
+                                                               train/loss_epoch:
+                                                               2.489            
+shutdown can only be called once
+[1;34mwandb[0m: 
+[1;34mwandb[0m: 🚀 View run [33mchange-st-2026-12-11_08:10:59[0m at: [34mhttps://forge.coreweave.com/wandb/susanketsarkar14836-esri/esri-vlm-change/runs/tea1krgh[0m
+[1;34mwandb[0m: Find logs at: [1;35mwandb/run-20261211_081100-tea1krgh/logs[0m

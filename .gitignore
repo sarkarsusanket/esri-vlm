@@ -12,3 +12,6 @@ esri-vlm/
 viz/
 vocab_out/
 *.pid
+*.png
+model-ckpt/
+runs/

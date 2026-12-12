@@ -1,0 +1,56 @@
+# Stage-2 spatio-temporal change-CLIP on data-change-v2.
+# The stage-1 checkpoint (omya10lg last.ckpt) is loaded and frozen by default:
+#   * image side : DINOv2-L/14 tokens -> in-proj -> 2-layer transformer  (frozen)
+#   * text side  : Qwen EOS state -> in-proj -> 2-layer MLP              (frozen)
+#   * SigLIP scale/bias head                                          (frozen)
+# Trainable: the SpatioTemporalEncoder (RoPE3D over (t,h,w) + pooling query).
+# Loss: one global in-batch SigLIP between the pair embedding and the change caption.
+seed_everything: 0
+
+# ---- Weights & Biases
+use_wandb: true
+wandb_project: "esri-vlm-change"
+wandb_entity: null
+wandb_tags: "dinov2-L,qwen3-0.6b,siglip,change-v2,ste-rope3d,freeze-base"
+wandb_offline: false
+# continue the existing W&B run across restarts (null -> new run each start)
+wandb_id: "tea1krgh"
+
+# exact resume of a STE run (weights + optimizer + scheduler + epoch/step), e.g. last.ckpt
+ckpt_path: null
+
+model:
+  base_ckpt: /home/ssarkar/esri-vlm/model-ckpt/omya10lg/checkpoints/last.ckpt
+  in_dim: 1024           # DINOv2-L / Qwen3-Embedding-0.6B hidden size
+  embed_dim: 512         # shared CLIP embedding dim -- must match the base checkpoint
+  mrl_dims: []           # Matryoshka prefix dims; [] -> train on the full dim only
+  st_layers: 4           # spatio-temporal encoder depth
+  st_heads: 8
+  st_ff: 0               # 0 -> 4 * embed_dim
+  st_dropout: 0.0
+  st_theta: 10000.0
+  freeze_base: true      # freeze the whole stage-1 checkpoint (2-layer trans + text MLP + heads)
+  lr: 2.0e-4
+  weight_decay: 0.0      # applied to ndim>=2 params only
+  warmup_steps: 500
+  max_steps: null        # null -> cosine schedule over trainer.estimated_stepping_batches
+
+data:
+  data_dir: /data/common/ssarkar/change-detect-captions/data-change-v2
+  image_l_dir: /data/common/ssarkar/change-detect-captions/data-change-v2/image-l
+  splits: "train,val"    # splits[0]=train, splits[1]=val
+  batch_size: 1024
+  num_workers: 8         # train workers/rank; val uses fewer (only active at epoch-end)
+
+trainer:
+  accelerator: auto
+  strategy: auto         # DDP on multi-GPU
+  devices: 2             # run with CUDA_VISIBLE_DEVICES=2,4 (only GPUs 2 and 4)
+  num_nodes: 1
+  precision: bf16-mixed
+  max_epochs: 50
+  log_every_n_steps: 10
+  val_check_interval: 1.0  # validate once per epoch
+  limit_val_batches: 100   # cap validation cost
+  enable_checkpointing: true
+  logger: null

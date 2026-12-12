@@ -1,0 +1,96 @@
+[precomp] splits={train: 664,158, val: 82,014, test: 82,014}  16 shard units, ~812 GB output, gpus=[0, 1, 2, 3, 4, 5, 6, 7]
+[precomp] ensuring DINOv2-L weights are cached ...
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+[precomp g0] loading DINOv2-L/14 on cuda:0 ...
+[precomp g5] loading DINOv2-L/14 on cuda:5 ...
+[precomp g1] loading DINOv2-L/14 on cuda:1 ...
+[precomp g4] loading DINOv2-L/14 on cuda:4 ...
+[precomp g7] loading DINOv2-L/14 on cuda:7 ...
+[precomp g2] loading DINOv2-L/14 on cuda:2 ...
+[precomp g6] loading DINOv2-L/14 on cuda:6 ...
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+[precomp g3] loading DINOv2-L/14 on cuda:3 ...
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+Using cache found in /home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/home/ssarkar/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+[precomp g3] model ready
+[precomp g6] model ready
+[precomp g0] model ready
+[precomp g5] model ready
+[precomp g7] model ready
+[precomp g2] model ready
+[precomp g1] model ready
+[precomp g4] model ready
+[precomp g7] train/before shard 0005 done  (139,870 rows, 669 rows/s)
+[precomp g0] train/after shard 0005 done  (139,870 rows, 652 rows/s)
+[precomp g2] val/before shard 0000 done  (213,086 rows, 697 rows/s)
+[precomp g7] val/after shard 0000 done  (221,884 rows, 708 rows/s)
+[precomp g0] test/after shard 0000 done  (221,884 rows, 680 rows/s)
+[precomp g6] test/before shard 0000 done  (213,086 rows, 623 rows/s)
+[precomp g3] finished 131,072 rows in 6.0 min
+[precomp g6] finished 213,086 rows in 6.0 min
+[precomp g4] finished 262,144 rows in 5.9 min
+[precomp g1] finished 262,144 rows in 5.9 min
+[precomp g7] finished 221,884 rows in 5.9 min
+[precomp g0] finished 221,884 rows in 6.0 min
+[precomp g5] finished 131,072 rows in 6.0 min
+[precomp g2] finished 213,086 rows in 5.9 min
+[precomp] DONE; wrote meta.json -> /data/common/ssarkar/change-detect-captions/data-change-v2/image-l
