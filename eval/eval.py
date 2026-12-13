@@ -1,19 +1,23 @@
 """
 Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption + Segmentation Datasets with MRL Support)
 
-Compatible with the **simplified SigLIP** model in `src/model.py`:
+Supports BOTH checkpoint families (auto-detected from the state_dict keys):
 
-    * frozen **DINOv2-ViT-L/14** backbone  -> (B, 257, 1024) CLS+patch features (in_dim)
-    * frozen **Qwen3-Embedding-0.6B**      -> (N, 1024) EOS states               (in_dim)
-    * trained **CLIP(in_dim=1024, embed_dim=512)** head:
-        - image : input projection + 2-layer transformer over the 257 tokens
-        - text  : input projection + 2-layer residual MLP over the EOS state
-    * `encode_image` / `encode_text` both return **L2-normalised** vectors, so all
-      similarities below are plain cosines (no logit scale/bias, no modality-gap removal).
+1. **Qwen-PEFT-LoRA** (trained by `src/finetune_lora.py`):
 
-The checkpoint is a Lightning file with `hyper_parameters` (in_dim, embed_dim, ...) and a
-`state_dict` whose keys carry the `model.` prefix (model.img_in_proj / model.text_in_proj /
-model.image_head / model.text_head / model.logit_scale / model.logit_bias).
+    * **DINOv2-ViT-L/14** (fine-tuned blocks, weights taken from the ckpt) -> (B, 257, 1024)
+    * **Qwen3-Embedding-0.6B** (frozen base + LoRA on q/k/v/o, from the ckpt) -> (N, 1024) EOS states
+    * trained heads:
+        - image : img_in_proj (1024->512) + 2-layer transformer over the 257 tokens
+        - text  : a single text_proj (1024->512) over the EOS state (the old TextMLP is gone)
+    * state_dict keys carry the `img_tower.` / `qwen.` / `text_proj.` / `dino.` prefixes.
+
+2. **original simplified SigLIP** (frozen DINO + frozen Qwen + trained `CLIP` head):
+    state_dict keys carry the `model.` prefix (model.img_in_proj / model.text_in_proj /
+    model.image_head / model.text_head / model.logit_scale / model.logit_bias).
+
+In both cases `encode_image` / `encode_text` return **L2-normalised** vectors, so all
+similarities below are plain cosines (no logit scale/bias, no modality-gap removal).
 
 Evaluation categories (all under BENCHMARK_ROOT=/data/susanket/vlm/eval):
   1. image-class/   class subfolders           -> Acc@1/5, T2I/I2T retrieval
@@ -34,11 +38,11 @@ Usage:
     python eval/eval.py --ckpt_path <ckpt> --seg_percentiles 2 5 10 20 40   # threshold sweep
 """
 import os
-# Pin the /data HF cache (Qwen3-Embedding-0.6B) and stay offline. MUST be set before
-# `transformers` is imported below.
-os.environ.setdefault("HF_HOME", "/data/susanket/.cache/huggingface")
+# Pin the HF cache (Qwen3-Embedding-0.6B) and stay offline. MUST be set before
+# `transformers` is imported below. (setdefault: an explicit HF_HOME env var wins.)
+os.environ.setdefault("HF_HOME", "/data/ssarkar/hf_cache")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1,2")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "2,4,5,7")
 
 
 import argparse
@@ -53,25 +57,27 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from transformers import AutoModel, AutoTokenizer
 
-sys.path.append(rf"/home/susanket/esri-vlm/src")
-sys.path.append(rf"/home/susanket/esri-vlm")
-from model import CLIP
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(_REPO_ROOT / "src"))
+sys.path.append(str(_REPO_ROOT))
+from model import CLIP, ImageTransformer
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
 
-BENCHMARK_ROOT = rf"/data/susanket/vlm/eval"
+BENCHMARK_ROOT = rf"/data/ssarkar/vlm/eval"
 
 # Frozen backbones (must match the precomputed training features exactly)
 DINOV2_REPO = "facebookresearch/dinov2"
 DINOV2_NAME = "dinov2_vitl14"                                   # CLS + 256 patches, 1024-d
-DINO_WEIGHTS = "/home/susanket/.cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth"
+DINO_WEIGHTS = str(Path.home() / ".cache/torch/hub/checkpoints/dinov2_vitl14_pretrain.pth")
 TEXT_MODEL_NAME = "Qwen/Qwen3-Embedding-0.6B"                    # EOS-state text tower
 TEXT_MAX_LENGTH = 256                                            # prompt tokens (explicit EOS appended on top)
 
@@ -155,9 +161,175 @@ def load_dino_vitl14(device: torch.device):
     return dino.eval().to(device, torch.float16)
 
 
-def load_vlm(ckpt_path: str, device: torch.device) -> VLM:
-    """Build the VLM from a Lightning checkpoint of the new simplified SigLIP model."""
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+# ==========================================
+# Qwen-PEFT-LoRA checkpoints (src/finetune_lora.py)
+#
+#   text  : Qwen3-0.6B (frozen base + LoRA on q/k/v/o)  -> EOS state -> text_proj (1024->512)
+#   image : DINOv2-L (fine-tuned blocks, from ckpt)     -> 257 tokens -> img_in_proj + ImageTransformer
+#   loss  : SigLIP global (logit_scale/logit_bias are NOT used for eval; plain cosine)
+#
+# Lightning ckpt layout (GlobalModule): state_dict keys prefixed with
+#   img_tower. / qwen. (PeftModel) / text_proj. / dino.  + hyper_parameters (in_dim, embed_dim,
+#   lora_r, lora_alpha, lora_dropout, ...).
+# ==========================================
+
+class ImageTowerHead(nn.Module):
+    """Image side of a finetune_lora checkpoint: in-proj + 2-layer transformer over 257 tokens."""
+
+    def __init__(self, in_dim: int = 1024, embed_dim: int = 512, nhead: int = 16,
+                 layers: int = 2, ff: int = 4096, tokens: int = 257):
+        super().__init__()
+        self.img_in_proj = nn.Linear(in_dim, embed_dim)
+        self.image_head = ImageTransformer(embed_dim, nhead, layers, ff, tokens)
+
+    def forward(self, tokens: torch.Tensor):
+        return self.image_head(self.img_in_proj(tokens))
+
+
+class VLM_LoRA:
+    """Qwen3-0.6B + PEFT-LoRA text tower + fine-tuned DINOv2-L image tower (finetune_lora.py).
+
+    Exposes the same `encode_image(pixels, return_patches=...)` / `encode_text(texts)` interface
+    as `VLM`, so the metric + report code is unchanged. Both encoders return L2-normalised
+    vectors (dot == cosine).
+    """
+
+    def __init__(self, image_tower: ImageTowerHead, text_proj: nn.Linear, qwen, dino,
+                 tokenizer, device: torch.device):
+        self.image_tower = image_tower
+        self.text_proj = text_proj
+        self.qwen = qwen
+        self.dino = dino
+        self.tokenizer = tokenizer
+        self.device = device
+        self.embed_dim = int(image_tower.img_in_proj.out_features)
+        self.in_dim = int(image_tower.img_in_proj.in_features)
+        self.eos_id = tokenizer.eos_token_id
+        self.pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    # ------------------------------------------------------------------ image
+    @torch.inference_mode()
+    def encode_image(self, pixels: torch.Tensor, return_patches: bool = False):
+        """pixels (B,3,H,W) -> cls (B,D) [and patches (B,P,D) when return_patches], both normalised."""
+        x = pixels.to(self.device, torch.float16)
+        out = self.dino.forward_features(x)
+        feats = torch.cat([out["x_norm_clstoken"].unsqueeze(1), out["x_norm_patchtokens"]], dim=1)
+        if feats.dtype != self.image_tower.img_in_proj.weight.dtype:
+            feats = feats.to(self.image_tower.img_in_proj.weight.dtype)
+        toks = self.image_tower(feats)
+        cls = F.normalize(toks[:, 0], dim=-1)
+        if return_patches:
+            return cls, F.normalize(toks[:, 1:], dim=-1)
+        return cls
+
+    # ------------------------------------------------------------------- text
+    @torch.inference_mode()
+    def encode_text(self, texts: List[str], batch_size: int = 256) -> torch.Tensor:
+        """list[str] -> (N, D) normalised embeddings via LoRA'd Qwen3 EOS state + text_proj.
+
+        Matches the training convention: tokens without special tokens + an explicit EOS,
+        right-padded, hidden state gathered at the EOS position.
+        """
+        outs: List[torch.Tensor] = []
+        for i in range(0, len(texts), batch_size):
+            batch = [str(t) for t in texts[i:i + batch_size]]
+            ids = self.tokenizer(
+                batch, add_special_tokens=False, truncation=True,
+                max_length=TEXT_MAX_LENGTH - 1,
+            )["input_ids"]
+            ids = [x + [self.eos_id] for x in ids]
+            L = max(len(x) for x in ids)
+            input_ids = torch.full((len(ids), L), self.pad_id, dtype=torch.long)
+            attn = torch.zeros((len(ids), L), dtype=torch.long)
+            for r, x in enumerate(ids):
+                input_ids[r, :len(x)] = torch.tensor(x, dtype=torch.long)
+                attn[r, :len(x)] = 1
+            input_ids, attn = input_ids.to(self.device), attn.to(self.device)
+            h = self.qwen(input_ids=input_ids, attention_mask=attn).last_hidden_state
+            last = attn.sum(dim=1) - 1                                  # EOS position (right pad)
+            eos = h[torch.arange(len(ids), device=self.device), last]
+            if eos.dtype != self.text_proj.weight.dtype:
+                eos = eos.to(self.text_proj.weight.dtype)
+            outs.append(F.normalize(self.text_proj(eos), dim=-1))
+        return torch.cat(outs, dim=0)
+
+
+def load_vlm_lora(ckpt: dict, ckpt_path: str, device: torch.device) -> VLM_LoRA:
+    """Build the VLM from a Lightning checkpoint of the Qwen-PEFT-LoRA model (finetune_lora.py)."""
+    from peft import LoraConfig, get_peft_model
+
+    hp = dict(ckpt.get("hyper_parameters", {}))
+    in_dim = int(hp.get("in_dim", 1024))
+    embed_dim = int(hp.get("embed_dim", 512))
+    lora_r = int(hp.get("lora_r", 8))
+    lora_alpha = float(hp.get("lora_alpha", 16.0))
+    lora_dropout = float(hp.get("lora_dropout", 0.05))
+    print(f"  hparams: in_dim={in_dim} embed_dim={embed_dim} "
+          f"lora r={lora_r} alpha={lora_alpha} dropout={lora_dropout}")
+
+    state = ckpt["state_dict"]
+
+    # ---- image tower (img_in_proj + image_head; logit_scale/logit_bias not used for eval)
+    image_tower = ImageTowerHead(in_dim, embed_dim)
+    tower_state = {k[len("img_tower."):]: v for k, v in state.items()
+                   if k.startswith("img_tower.")
+                   and not k.startswith(("img_tower.logit_scale", "img_tower.logit_bias"))}
+    missing, unexpected = image_tower.load_state_dict(tower_state, strict=False)
+    if unexpected:
+        raise ValueError(f"unexpected image-tower keys in {ckpt_path}: {unexpected[:6]}")
+    if missing:
+        raise ValueError(f"missing image-tower keys in {ckpt_path}: {missing[:6]}")
+    print(f"  loaded {len(tower_state)} image-tower tensors from {Path(ckpt_path).name}")
+    image_tower = image_tower.to(device).eval()
+
+    # ---- text bridge: EOS (1024) -> embed_dim (random-init Linear in training)
+    text_proj = nn.Linear(in_dim, embed_dim)
+    tp_state = {k[len("text_proj."):]: v for k, v in state.items() if k.startswith("text_proj.")}
+    text_proj.load_state_dict(tp_state, strict=True)
+    print(f"  loaded text_proj {tuple(text_proj.weight.shape)} from {Path(ckpt_path).name}")
+    text_proj = text_proj.to(device).eval()
+
+    # ---- Qwen base (frozen) + PEFT LoRA adapters from the ckpt
+    print("  loading Qwen3-Embedding-0.6B + PEFT-LoRA ...")
+    base = AutoModel.from_pretrained(
+        TEXT_MODEL_NAME, torch_dtype=torch.bfloat16, attn_implementation="sdpa")
+    base.config.use_cache = False
+    lora_cfg = LoraConfig(task_type=None,
+                          target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+                          r=lora_r, lora_alpha=lora_alpha, lora_dropout=lora_dropout, bias="none")
+    qwen = get_peft_model(base, lora_cfg)
+    lora_state = {k[len("qwen."):]: v for k, v in state.items()
+                  if k.startswith("qwen.") and (".lora_A." in k or ".lora_B." in k)}
+    n_pairs = sum(1 for k in lora_state if ".lora_A." in k)
+    qwen.load_state_dict(lora_state, strict=False)
+    if n_pairs == 0:
+        raise ValueError(f"no LoRA adapter weights found in {ckpt_path} (expected 28 layers x 4)")
+    print(f"  loaded {len(lora_state)} LoRA tensors ({n_pairs} q/k/v/o pairs) into {Path(ckpt_path).name}")
+    qwen = qwen.to(device).eval()
+
+    # ---- DINO: full weights from the ckpt (includes the fine-tuned blocks)
+    print("  loading DINOv2-ViT-L/14 weights from checkpoint ...")
+    dino = torch.hub.load(DINOV2_REPO, DINOV2_NAME, pretrained=False, trust_repo=True)
+    dino_state = {k[len("dino."):]: v for k, v in state.items() if k.startswith("dino.")}
+    if len(dino_state) < 100:
+        raise ValueError(f"checkpoint has no full DINO state dict ({len(dino_state)} 'dino.*' keys) "
+                         f"- cannot reconstruct the fine-tuned image backbone")
+    missing, unexpected = dino.load_state_dict(dino_state, strict=False)
+    if unexpected:
+        raise ValueError(f"unexpected dino keys in {ckpt_path}: {unexpected[:6]}")
+    if missing:
+        print(f"  WARNING: {len(missing)} dino keys left at random init, e.g. {missing[:6]}")
+    dino = dino.eval().to(device, torch.float16)
+
+    tokenizer = AutoTokenizer.from_pretrained(TEXT_MODEL_NAME)
+    vlm = VLM_LoRA(image_tower, text_proj, qwen, dino, tokenizer, device)
+    print(f"  VLM ready (LoRA) | embed_dim={vlm.embed_dim} | dino={DINOV2_NAME} | text={TEXT_MODEL_NAME}")
+    return vlm
+
+
+def load_vlm_legacy(ckpt: dict, ckpt_path: str, device: torch.device) -> VLM:
+    """Build the VLM from a Lightning checkpoint of the original simplified SigLIP model
+    (frozen DINO + frozen Qwen + trained CLIP head with the `model.` key prefix)."""
     hp = dict(ckpt.get("hyper_parameters", {}))
     in_dim = int(hp.get("in_dim", 1024))
     embed_dim = int(hp.get("embed_dim", 512))
@@ -183,6 +355,23 @@ def load_vlm(ckpt_path: str, device: torch.device) -> VLM:
     vlm = VLM(clip_head, dino, text_model, tokenizer, device)
     print(f"  VLM ready | embed_dim={vlm.embed_dim} | dino={DINOV2_NAME} | text={TEXT_MODEL_NAME}")
     return vlm
+
+
+def load_vlm(ckpt_path: str, device: torch.device):
+    """Auto-detect the checkpoint type and build the matching VLM.
+
+    * Qwen-PEFT-LoRA checkpoint (src/finetune_lora.py)  -> `VLM_LoRA`
+    * original simplified SigLIP checkpoint (`model.*` keys) -> `VLM`
+    """
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    keys = list(ckpt["state_dict"].keys())
+    if any(".lora_A." in k or ".lora_B." in k for k in keys):
+        print("  detected Qwen-PEFT-LoRA checkpoint (finetune_lora.py format)")
+        return load_vlm_lora(ckpt, ckpt_path, device)
+    if any(k.startswith("model.") for k in keys):
+        print("  detected original simplified-SigLIP checkpoint")
+        return load_vlm_legacy(ckpt, ckpt_path, device)
+    raise ValueError(f"unrecognised checkpoint format, first keys: {keys[:8]}")
 
 
 # ==========================================
@@ -994,7 +1183,11 @@ def generate_html_report(
 
 def main():
     parser = argparse.ArgumentParser(description="Evaluate the simplified SigLIP checkpoint on class, caption and segmentation evaluation suites with MRL support.")
-    parser.add_argument("--ckpt_path", type=str, required=True, help="Path to .ckpt checkpoint file (new simplified SigLIP)")
+    parser.add_argument("--ckpt_path", type=str, required=True,
+                        help="Path to .ckpt checkpoint file (Qwen-PEFT-LoRA from src/finetune_lora.py, "
+                             "or the original simplified SigLIP)")
+    parser.add_argument("--benchmark_root", type=str, default=BENCHMARK_ROOT,
+                        help=f"Benchmark root containing image-class/ image-cap/ image-seg/ (default: {BENCHMARK_ROOT})")
     parser.add_argument("--output", type=str, default=None, help="Output HTML path")
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--image_size", type=int, default=224)
@@ -1013,7 +1206,7 @@ def main():
     print(f"Evaluating MRL dimensions: {args.mrl_dims}")
     vlm = load_vlm(args.ckpt_path, device)
 
-    benchmark_root = Path(BENCHMARK_ROOT)
+    benchmark_root = Path(args.benchmark_root)
     class_dir = benchmark_root / "image-class"
     cap_dir = benchmark_root / "image-cap"
     seg_dir = benchmark_root / "image-seg"
@@ -1063,7 +1256,7 @@ def main():
 
     # 4. Generate HTML Report
     output_path = args.output or f"eval_report_{Path(args.ckpt_path).stem}_mrl.html"
-    generate_html_report(args.ckpt_path, BENCHMARK_ROOT, class_results, cap_results,
+    generate_html_report(args.ckpt_path, str(benchmark_root), class_results, cap_results,
                          seg_results, args.seg_percentiles, args.mrl_dims, output_path)
 
 
