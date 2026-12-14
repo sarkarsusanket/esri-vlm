@@ -1,7 +1,13 @@
 """
 Image-Text Cross-Modal Evaluation Script (Class-based Folders + Parquet Caption + Segmentation Datasets with MRL Support)
 
-Supports BOTH checkpoint families (auto-detected from the state_dict keys):
+Supports THREE checkpoint families (auto-detected from the checkpoint layout):
+
+3. **full CLIP fine-tune** (trained by `src/train.py`, openai/clip-vit-large-patch14):
+    top-level `model` key holding the HF CLIP state dict (`model.vision_model.*`,
+    `model.text_model.*`, `model.visual_projection`, `model.text_projection`,
+    `model.logit_scale`) plus a `config` dict. One shared 768-d L2-normalised space:
+    image CLS + 256 patch tokens, and EOS-pooled text.
 
 1. **Qwen-PEFT-LoRA** (trained by `src/finetune_lora.py`):
 
@@ -67,7 +73,7 @@ from transformers import AutoModel, AutoTokenizer
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(_REPO_ROOT / "src"))
 sys.path.append(str(_REPO_ROOT))
-from model import CLIP, ImageTransformer
+from model import CLIP as CLIPFineTuned    # new full-fine-tune wrapper (src/model.py, HF CLIP)
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -83,6 +89,96 @@ TEXT_MAX_LENGTH = 256                                            # prompt tokens
 
 
 # ==========================================
+# Legacy trained heads (inlined from the pre-refactor src/model.py)
+#
+# The trainers for families 1-2 were removed from src/ when it was refactored for the
+# CLIP full fine-tune; eval.py keeps these head definitions self-contained so those old
+# checkpoints remain evaluable. `CLIPHead` is the old `CLIP` class.
+# ==========================================
+
+class TextMLP(nn.Module):
+    """Two-layer MLP with a residual skip around the whole block.
+
+    ``x (N, D) -> (N, D)``  :  ``x + fc2(gelu(fc1(x)))``.
+    """
+
+    def __init__(self, dim: int, hidden: int):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, hidden)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.fc2(self.act(self.fc1(x)))
+
+
+class ImageTransformer(nn.Module):
+    """Two transformer layers (pre-norm self-attention + FFN) over the CLS + patch tokens.
+
+    ``x (B, T, D) -> (B, T, D)`` where ``T = 1 (CLS) + P (patches)``, with a learnable
+    position embedding added before the stack.
+    """
+
+    def __init__(self, dim: int, nhead: int, num_layers: int, ff_dim: int, num_tokens: int):
+        super().__init__()
+        self.num_tokens = num_tokens
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, dim))
+        layer = nn.TransformerEncoderLayer(
+            d_model=dim,
+            nhead=nhead,
+            dim_feedforward=ff_dim,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers, enable_nested_tensor=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] != self.num_tokens:
+            raise ValueError(f"expected {self.num_tokens} tokens, got {x.shape[1]}")
+        x = x + self.pos_embed
+        return self.encoder(x)
+
+
+class CLIPHead(nn.Module):
+    """Old simplified-SigLIP head (pre-refactor `CLIP`): in-projs + residual heads.
+
+    Everything L2-normalised, so a dot product is a cosine similarity.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 1024,
+        embed_dim: int = 1024,
+        img_nhead: int = 16,
+        img_layers: int = 2,
+        img_ff: int = 4096,
+        img_tokens: int = 257,   # 1 CLS + 256 DINOv2-L/14 patches (16x16 grid)
+        text_hidden: int = 2048,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.embed_dim = embed_dim
+        self.img_in_proj = nn.Linear(in_dim, embed_dim)
+        self.text_in_proj = nn.Linear(in_dim, embed_dim)
+        self.image_head = ImageTransformer(embed_dim, img_nhead, img_layers, img_ff, img_tokens)
+        self.text_head = TextMLP(embed_dim, text_hidden)
+
+    def encode_image(self, dino: torch.Tensor):
+        """dino (B, 1 + P, in_dim) -> (cls (B, D), patches (B, P, D)), both L2-normalised."""
+        dino = self.img_in_proj(dino)
+        out = self.image_head(dino)
+        cls = F.normalize(out[:, 0], dim=-1)
+        patches = F.normalize(out[:, 1:], dim=-1)
+        return cls, patches
+
+    def encode_text(self, emb: torch.Tensor) -> torch.Tensor:
+        """emb (N, in_dim) precomputed EOS states -> (N, D) L2-normalised."""
+        emb = self.text_in_proj(emb)
+        return F.normalize(self.text_head(emb), dim=-1)
+
+
+# ==========================================
 # Model loading (new simplified SigLIP + frozen backbones)
 # ==========================================
 
@@ -94,7 +190,7 @@ class VLM:
     L2-normalised vectors (dot == cosine).
     """
 
-    def __init__(self, clip_head: CLIP, dino, text_model, tokenizer, device: torch.device):
+    def __init__(self, clip_head: CLIPHead, dino, text_model, tokenizer, device: torch.device):
         self.clip_head = clip_head
         self.dino = dino
         self.text_model = text_model
@@ -335,7 +431,7 @@ def load_vlm_legacy(ckpt: dict, ckpt_path: str, device: torch.device) -> VLM:
     embed_dim = int(hp.get("embed_dim", 512))
     print(f"  hparams: in_dim={in_dim} embed_dim={embed_dim} mrl_dims={hp.get('mrl_dims')}")
 
-    clip_head = CLIP(in_dim=in_dim, embed_dim=embed_dim)
+    clip_head = CLIPHead(in_dim=in_dim, embed_dim=embed_dim)
     state = {k[len("model."):]: v for k, v in ckpt["state_dict"].items() if k.startswith("model.")}
     missing, unexpected = clip_head.load_state_dict(state, strict=False)
     if unexpected:
@@ -357,13 +453,98 @@ def load_vlm_legacy(ckpt: dict, ckpt_path: str, device: torch.device) -> VLM:
     return vlm
 
 
+# ==========================================
+# Full CLIP fine-tune checkpoints (src/train.py)
+#
+#   model : openai/clip-vit-large-patch14, both towers fully fine-tuned
+#   space : one shared 768-d L2-normalised space (projection_dim):
+#             image CLS + 256 patch tokens  (post_layernorm -> visual_projection)
+#             text, EOS-pooled              (text_model -> text_projection)
+#   ckpt  : top-level "model" = HF CLIP state dict, plus "config" / "step" / "optimizer"
+# ==========================================
+
+class VLM_CLIP:
+    """Full-fine-tuned CLIP-L/14 (src/train.py) behind the shared eval interface.
+
+    `encode_image(pixels, return_patches=...)` / `encode_text(texts)` return L2-normalised
+    vectors computed exactly as at training time (bf16 autocast on CUDA; text pooled at
+    the EOS token with the same BOS/EOS tokenisation as `src/data.py`).
+    """
+
+    def __init__(self, clip: CLIPFineTuned, tokenizer, device: torch.device):
+        self.clip = clip
+        self.tokenizer = tokenizer
+        self.device = device
+        self.embed_dim = int(clip.embed_dim)
+        self.in_dim = 1024
+        self._use_autocast = (device.type == "cuda")
+
+    # ------------------------------------------------------------------ image
+    @torch.inference_mode()
+    def encode_image(self, pixels: torch.Tensor, return_patches: bool = False):
+        """pixels (B,3,H,W) -> cls (B,D) [and patches (B,P,D) when return_patches], normalised."""
+        pixels = pixels.to(self.device)
+        if self._use_autocast:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                cls, patches = self.clip.images(pixels)
+        else:
+            cls, patches = self.clip.images(pixels)
+        cls = cls.float()
+        if return_patches:
+            return cls, patches.float()
+        return cls
+
+    # ------------------------------------------------------------------- text
+    @torch.inference_mode()
+    def encode_text(self, texts: List[str], batch_size: int = 256) -> torch.Tensor:
+        """list[str] -> (N, D) normalised embeddings (same tokenisation as training)."""
+        outs: List[torch.Tensor] = []
+        for i in range(0, len(texts), batch_size):
+            batch = [str(t) for t in texts[i:i + batch_size]]
+            ids = torch.tensor(
+                self.tokenizer(
+                    batch, add_special_tokens=True, truncation=True,
+                    max_length=77, padding="max_length",
+                )["input_ids"],
+                dtype=torch.long,
+            ).to(self.device)
+            if self._use_autocast:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    emb = self.clip.text(ids)
+            else:
+                emb = self.clip.text(ids)
+            outs.append(emb.float())
+        return torch.cat(outs, dim=0)
+
+
+def load_vlm_clip(ckpt: dict, ckpt_path: str, device: torch.device) -> VLM_CLIP:
+    """Build the VLM from a src/train.py checkpoint (full CLIP fine-tune)."""
+    model_name = ckpt.get("config", {}).get("model_name", "openai/clip-vit-large-patch14")
+    print(f"  loading {model_name} ...")
+    clip = CLIPFineTuned(model_name)
+    clip.load_state_dict(ckpt["model"], strict=True)   # wrapper state dict keys = "model.*"
+    clip = clip.to(device).eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    print(f"  loaded {len(ckpt['model'])} tensors (strict) from {Path(ckpt_path).name} "
+          f"| step={ckpt.get('step')} | embed_dim={clip.embed_dim} | patches={clip.num_patches}")
+    vlm = VLM_CLIP(clip, tokenizer, device)
+    print(f"  VLM ready (CLIP-L/14 full fine-tune) | embed_dim={vlm.embed_dim}")
+    return vlm
+
+
 def load_vlm(ckpt_path: str, device: torch.device):
     """Auto-detect the checkpoint type and build the matching VLM.
 
+    * full CLIP fine-tune (src/train.py): top-level `model` + `config` keys
     * Qwen-PEFT-LoRA checkpoint (src/finetune_lora.py)  -> `VLM_LoRA`
     * original simplified SigLIP checkpoint (`model.*` keys) -> `VLM`
     """
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # full CLIP fine-tune: weights under "model" (no "state_dict"), HF CLIP keys
+    if "model" in ckpt and "state_dict" not in ckpt:
+        if any(k.startswith("model.vision_model.") for k in ckpt["model"]):
+            print("  detected full-CLIP fine-tune checkpoint (src/train.py format)")
+            return load_vlm_clip(ckpt, ckpt_path, device)
     keys = list(ckpt["state_dict"].keys())
     if any(".lora_A." in k or ".lora_B." in k for k in keys):
         print("  detected Qwen-PEFT-LoRA checkpoint (finetune_lora.py format)")
@@ -1182,10 +1363,10 @@ def generate_html_report(
 # ==========================================
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate the simplified SigLIP checkpoint on class, caption and segmentation evaluation suites with MRL support.")
+    parser = argparse.ArgumentParser(description="Evaluate CLIP / SigLIP-family checkpoints on class, caption and segmentation evaluation suites with MRL support.")
     parser.add_argument("--ckpt_path", type=str, required=True,
-                        help="Path to .ckpt checkpoint file (Qwen-PEFT-LoRA from src/finetune_lora.py, "
-                             "or the original simplified SigLIP)")
+                        help="Path to .ckpt checkpoint file (full CLIP fine-tune from src/train.py, "
+                             "Qwen-PEFT-LoRA from src/finetune_lora.py, or the original simplified SigLIP)")
     parser.add_argument("--benchmark_root", type=str, default=BENCHMARK_ROOT,
                         help=f"Benchmark root containing image-class/ image-cap/ image-seg/ (default: {BENCHMARK_ROOT})")
     parser.add_argument("--output", type=str, default=None, help="Output HTML path")
